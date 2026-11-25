@@ -1,0 +1,24 @@
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.venv*/
+venv/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Invoice files
+backend/uploads/
+backend/sample_invoice.jpg
+backend/sample_invoice.png
+
+# Frontend
+node_modules/
+dist/
+
+# Mac
+.DS_Store

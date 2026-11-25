@@ -1,0 +1,95 @@
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: Inter, Arial, sans-serif;
+  background: #f4f6fa;
+  color: #1f2937;
+}
+
+.app {
+  min-height: 100vh;
+}
+
+.header {
+  background: #172554;
+  color: white;
+  padding: 32px 20px;
+  text-align: center;
+}
+
+.header h1 {
+  margin: 0 0 10px;
+  font-size: 30px;
+}
+
+.header p {
+  margin: 0;
+  color: #cbd5e1;
+}
+
+.container {
+  width: min(900px, 92%);
+  margin: 35px auto;
+}
+
+.upload-card,
+.result-card {
+  background: white;
+  padding: 28px;
+  border-radius: 14px;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.06);
+  margin-bottom: 24px;
+}
+
+.upload-card h2,
+.result-card h2 {
+  margin-top: 0;
+}
+
+input[type="file"] {
+  display: block;
+  width: 100%;
+  margin: 20px 0;
+  padding: 14px;
+  border: 1px dashed #94a3b8;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+button {
+  background: #2563eb;
+  color: white;
+  border: none;
+  padding: 12px 22px;
+  border-radius: 8px;
+  font-size: 15px;
+  cursor: pointer;
+}
+
+button:hover {
+  background: #1d4ed8;
+}
+
+button:disabled {
+  background: #94a3b8;
+  cursor: not-allowed;
+}
+
+.result-card p {
+  padding: 12px;
+  margin: 0;
+  border-bottom: 1px solid #e5e7eb;
+}
+
+.result-card h3 {
+  margin-top: 25px;
+}
+
+.error {
+  color: #dc2626;
+  margin-top: 15px;
+}
