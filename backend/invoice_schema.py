@@ -1,6 +1,6 @@
 
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -45,6 +45,28 @@ class FinanceSubmissionResponse(BaseModel):
     invoice_number: Optional[str] = None
 
 
+class DuplicateMatchEvidence(BaseModel):
+    invoice_id: int
+    invoice_number: Optional[str] = None
+    vendor_name: Optional[str] = None
+    vendor_gstin: Optional[str] = None
+    classification: Literal["confirmed_duplicate", "possible_duplicate"]
+    evidence: list[str] = Field(default_factory=list)
+    submission_status: Literal["not_submitted", "submitted"]
+    submission_in_progress: bool = False
+
+
+class DuplicateCheckResponse(BaseModel):
+    classification: Literal["no_duplicate", "possible_duplicate", "confirmed_duplicate"]
+    matches: list[DuplicateMatchEvidence] = Field(default_factory=list)
+    message: str
+
+
+class DuplicateReviewRequest(BaseModel):
+    decision: Literal["not_duplicate"]
+    reason: str = Field(min_length=5, max_length=500)
+
+
 class InvoiceRecordCreate(InvoiceData):
     source_filename: Optional[str] = None
 
@@ -63,6 +85,13 @@ class InvoiceRecordResponse(InvoiceData):
     submission_status: Literal["not_submitted", "submitted"]
     submission_id: Optional[str] = None
     submission_message: Optional[str] = None
+    submission_in_progress: bool = False
+    duplicate_status: Literal["no_duplicate", "possible_duplicate", "confirmed_duplicate"]
+    duplicate_matches: list[DuplicateMatchEvidence] = Field(default_factory=list)
+    duplicate_of_invoice_id: Optional[int] = None
+    duplicate_review_decision: Optional[Literal["not_duplicate"]] = None
+    duplicate_reviewed_candidate_ids: list[int] = Field(default_factory=list)
+    duplicate_review_reason: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -79,3 +108,14 @@ class InvoiceStatsResponse(BaseModel):
     pending_review: int
     validated: int
     submitted: int
+
+
+class InvoiceAuditEventResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    invoice_id: int
+    event_type: str
+    timestamp: datetime
+    description: str
+    details: dict[str, Any] = Field(default_factory=dict)

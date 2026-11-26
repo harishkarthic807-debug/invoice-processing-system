@@ -111,6 +111,7 @@ function getStatusClass(status) {
 }
 
 function getSubmissionStatusClass(status) {
+  if (status === "submitting") return "badge-submitting";
   return status === "submitted" ? "badge-submitted" : "badge-not-submitted";
 }
 
@@ -202,6 +203,17 @@ function Icon({ name, size = 18 }) {
   );
 }
 
+function DuplicateStatusBadge({ record }) {
+  const isReviewed = record.duplicateReviewDecision === "not_duplicate";
+  if (record.duplicateStatus === "confirmed_duplicate") {
+    return <span className="duplicate-badge duplicate-badge-confirmed">Confirmed</span>;
+  }
+  if (record.duplicateStatus === "possible_duplicate") {
+    return <span className={`duplicate-badge ${isReviewed ? "duplicate-badge-reviewed" : "duplicate-badge-possible"}`}>{isReviewed ? "Reviewed" : "Possible"}</span>;
+  }
+  return <span className="duplicate-badge duplicate-badge-clear">No match</span>;
+}
+
 function InvoiceTable({ records, onOpen, onEmpty, compact = false }) {
   if (records.length === 0) {
     return (
@@ -224,6 +236,7 @@ function InvoiceTable({ records, onOpen, onEmpty, compact = false }) {
             <th>Invoice date</th>
             <th className="align-right">Amount</th>
             <th>Validation</th>
+            <th>Duplicate check</th>
             <th>Finance</th>
             <th><span className="visually-hidden">Action</span></th>
           </tr>
@@ -241,7 +254,8 @@ function InvoiceTable({ records, onOpen, onEmpty, compact = false }) {
                 <td>{formatDate(record.editedInvoice.invoiceDate)}</td>
                 <td className="align-right amount-cell">{formatCurrency(record.editedInvoice.totalAmount)}</td>
                 <td><span className={`status-badge ${getStatusClass(status)}`}><span />{status}</span></td>
-                <td><span className={`status-badge ${getSubmissionStatusClass(record.submissionStatus)}`}><span />{record.submissionStatus === "submitted" ? "Submitted" : "Not submitted"}</span></td>
+                <td><DuplicateStatusBadge record={record} /></td>
+                <td><span className={`status-badge ${getSubmissionStatusClass(record.submissionInProgress ? "submitting" : record.submissionStatus)}`}><span />{record.submissionInProgress ? "Submitting" : record.submissionStatus === "submitted" ? "Submitted" : "Not submitted"}</span></td>
                 <td className="table-action-cell">
                   <button className="table-action" onClick={() => onOpen(record)} aria-label={`View ${record.editedInvoice.invoiceNumber || record.fileName}`}>
                     <Icon name="arrow" size={16} />
@@ -267,6 +281,7 @@ function App() {
   const [databaseAvailable, setDatabaseAvailable] = useState(null);
   const [dashboardReloadKey, setDashboardReloadKey] = useState(0);
   const [historyReloadKey, setHistoryReloadKey] = useState(0);
+  const [auditReloadKey, setAuditReloadKey] = useState(0);
   const [activeRecordId, setActiveRecordId] = useState(null);
   const [file, setFile] = useState(null);
   const [filePreview, setFilePreview] = useState("");
@@ -277,6 +292,8 @@ function App() {
   const [savingRecordId, setSavingRecordId] = useState(null);
   const [submitting, setSubmitting] = useState(false);
   const [submittingRecordId, setSubmittingRecordId] = useState(null);
+  const [reviewingDuplicate, setReviewingDuplicate] = useState(false);
+  const [duplicateReviewError, setDuplicateReviewError] = useState("");
   const fileInputRef = useRef(null);
   const selectedPreviewRef = useRef(null);
   const recordPreviewUrls = useRef(new Set());
@@ -397,6 +414,11 @@ function App() {
         savedInvoice: null,
         validationStatus: response.data.validation?.is_valid ? "valid" : "needs_review",
         validationIssues: response.data.validation?.issues || [],
+        duplicateStatus: response.data.duplicate_check?.classification || "no_duplicate",
+        duplicateMatches: response.data.duplicate_check?.matches || [],
+        duplicateReviewDecision: null,
+        duplicateReviewedCandidateIds: [],
+        duplicateReviewReason: "",
         submissionStatus: "not_submitted",
         submissionId: null,
         submissionResult: null,
@@ -408,6 +430,7 @@ function App() {
 
       setRecords((current) => [record, ...current]);
       setActiveRecordId(record.localKey);
+      setDuplicateReviewError("");
       if (selectedPreviewRef.current) URL.revokeObjectURL(selectedPreviewRef.current);
       selectedPreviewRef.current = null;
       setFile(null);
@@ -467,6 +490,7 @@ function App() {
       setDatabaseAvailable(true);
       refreshDashboard();
       refreshHistory();
+      setAuditReloadKey((current) => current + 1);
     } catch (error) {
       updateRecord(localKey, { saveError: getApiErrorMessage(error), savedInvoice: null, saveMessage: "" });
     } finally {
@@ -508,8 +532,27 @@ function App() {
       });
       refreshDashboard();
       refreshHistory();
+      setAuditReloadKey((current) => current + 1);
     } catch (error) {
-      updateRecord(localKey, { submissionError: getApiErrorMessage(error) });
+      const message = getApiErrorMessage(error);
+      updateRecord(localKey, { submissionError: message });
+      setAuditReloadKey((current) => current + 1);
+      if (error.response?.status === 409 && activeRecord.id) {
+        try {
+          const refreshed = await axios.get(`${API_BASE_URL}/api/invoices/${activeRecord.id}`);
+          updateRecord(localKey, {
+            ...normalizeApiRecord(refreshed.data, {
+              localKey,
+              previewUrl: activeRecord.previewUrl,
+              invoiceResponse: activeRecord.invoiceResponse,
+            }),
+            submissionError: message,
+          });
+        } catch {
+          // The server response remains visible as the submission error.
+        }
+        refreshHistory();
+      }
     } finally {
       submissionInProgress.current = false;
       setSubmittingRecordId(null);
@@ -517,7 +560,50 @@ function App() {
     }
   };
 
+  const handleDuplicateReview = async (reason) => {
+    if (!activeRecord?.id || reviewingDuplicate) return;
+    const localKey = activeRecord.localKey;
+    setReviewingDuplicate(true);
+    setDuplicateReviewError("");
+    try {
+      const response = await axios.post(
+        `${API_BASE_URL}/api/invoices/${activeRecord.id}/duplicate-review`,
+        { decision: "not_duplicate", reason },
+      );
+      updateRecord(localKey, normalizeApiRecord(response.data, {
+        localKey,
+        previewUrl: activeRecord.previewUrl,
+        invoiceResponse: activeRecord.invoiceResponse,
+      }));
+      refreshDashboard();
+      refreshHistory();
+      setAuditReloadKey((current) => current + 1);
+    } catch (error) {
+      setDuplicateReviewError(getApiErrorMessage(error));
+      setAuditReloadKey((current) => current + 1);
+      if (error.response?.status === 409) {
+        refreshHistory();
+        try {
+          const refreshed = await axios.get(`${API_BASE_URL}/api/invoices/${activeRecord.id}`);
+          updateRecord(localKey, {
+            ...normalizeApiRecord(refreshed.data, {
+              localKey,
+              previewUrl: activeRecord.previewUrl,
+              invoiceResponse: activeRecord.invoiceResponse,
+            }),
+            duplicateReviewError: getApiErrorMessage(error),
+          });
+        } catch {
+          // Keep the review error visible if the invoice cannot be refreshed.
+        }
+      }
+    } finally {
+      setReviewingDuplicate(false);
+    }
+  };
+
   const openRecord = (record) => {
+    setDuplicateReviewError("");
     const existing = records.find((item) => item.id === record.id);
     const selected = existing?.isDirty
       ? existing
@@ -622,10 +708,14 @@ function App() {
               submitting={submitting}
               saving={saving && savingRecordId === activeRecord?.localKey}
               isSubmittingRecord={submittingRecordId === activeRecord?.localKey}
+              duplicateReviewing={reviewingDuplicate}
+              duplicateReviewError={duplicateReviewError}
+              auditReloadKey={auditReloadKey}
               onNavigate={navigate}
               onFieldChange={handleFieldChange}
               onSave={handleSaveChanges}
               onSubmit={handleSubmitToFinance}
+              onReviewDuplicate={handleDuplicateReview}
               onHistory={() => navigate("history")}
             />
           )}
@@ -753,7 +843,11 @@ function UploadPage({
   );
 }
 
-function ReviewPage({ record, errors, submitting, saving, isSubmittingRecord, onNavigate, onFieldChange, onSave, onSubmit, onHistory }) {
+function ReviewPage({
+  record, errors, submitting, saving, isSubmittingRecord, duplicateReviewing,
+  duplicateReviewError, auditReloadKey, onNavigate, onFieldChange, onSave,
+  onSubmit, onReviewDuplicate, onHistory,
+}) {
   if (!record) {
     return (
       <div className="page-view review-page">
@@ -776,6 +870,8 @@ function ReviewPage({ record, errors, submitting, saving, isSubmittingRecord, on
     : !record.isDirty ? record.validationIssues : [];
   const hasValidationIssues = validationIssues.length > 0 || (!record.isDirty && record.validationStatus === "needs_review");
   const extractionIssues = record.invoiceResponse?.validation?.issues || [];
+  const duplicateBlocked = record.duplicateStatus === "confirmed_duplicate"
+    || (record.duplicateStatus === "possible_duplicate" && record.duplicateReviewDecision !== "not_duplicate");
 
   return (
     <div className="page-view review-page">
@@ -790,6 +886,13 @@ function ReviewPage({ record, errors, submitting, saving, isSubmittingRecord, on
         <div className="review-document-title"><span className="document-title-icon"><Icon name="file" size={17} /></span><span><strong>{record.editedInvoice.invoiceNumber || "Invoice details"}</strong><small>{record.fileName}</small></span></div>
         <span className={`status-badge ${getStatusClass(status)} review-status`}><span />{status}</span>
       </div>
+
+      <DuplicateReviewPanel
+        record={record}
+        reviewing={duplicateReviewing}
+        error={duplicateReviewError}
+        onReview={onReviewDuplicate}
+      />
 
       <div className="review-grid">
         <section className="panel document-panel">
@@ -847,10 +950,11 @@ function ReviewPage({ record, errors, submitting, saving, isSubmittingRecord, on
 
           <div className="form-actions">
             <button className="button button-secondary" onClick={onSave} disabled={submitting || saving || record.submissionStatus === "submitted"}>{saving ? <><span className="spinner spinner-dark" />Saving…</> : saved ? <><Icon name="check" size={16} />Changes saved</> : "Save changes"}</button>
-            <button className="button button-primary" onClick={onSubmit} disabled={!saved || errors.length > 0 || submitting || saving || record.submissionStatus === "submitted"}>
+            <button className="button button-primary" onClick={onSubmit} disabled={!saved || errors.length > 0 || duplicateBlocked || record.submissionInProgress || submitting || saving || record.submissionStatus === "submitted"}>
               {isSubmittingRecord ? <><span className="spinner" />Submitting…</> : record.submissionStatus === "submitted" ? <>Submitted <Icon name="check" size={16} /></> : <>Submit to finance <Icon name="arrow" size={16} /></>}
             </button>
           </div>
+          {record.submissionInProgress && <div className="submission-in-progress-note" role="status">A finance submission is already in progress for this invoice.</div>}
           <p className="save-disclaimer">Save persists invoice fields and validation results to SQLite. Uploaded image files are not retained in the database.</p>
           {record.saveMessage && <div className="save-confirmation" role="status"><Icon name="check" size={16} /><span>{record.saveMessage}</span></div>}
           {record.saveError && <div className="inline-alert submission-alert" role="alert"><Icon name="alert" size={17} /><span>Could not save invoice: {record.saveError}</span></div>}
@@ -863,7 +967,137 @@ function ReviewPage({ record, errors, submitting, saving, isSubmittingRecord, on
           )}
         </section>
       </div>
+
+      <InvoiceActivityTimeline invoiceId={record.id} reloadKey={auditReloadKey} />
     </div>
+  );
+}
+
+function DuplicateReviewPanel({ record, reviewing, error, onReview }) {
+  const [reason, setReason] = useState("");
+  if (record.duplicateStatus !== "confirmed_duplicate" && record.duplicateStatus !== "possible_duplicate") return null;
+
+  const isConfirmed = record.duplicateStatus === "confirmed_duplicate";
+  const matches = record.duplicateMatches || [];
+  const reviewed = !isConfirmed
+    && record.duplicateReviewDecision === "not_duplicate"
+    && (record.duplicateReviewedCandidateIds || []).length === matches.length
+    && matches.every((match) => record.duplicateReviewedCandidateIds.includes(match.invoice_id));
+  const submitReview = (event) => {
+    event.preventDefault();
+    if (reason.trim().length >= 5) onReview(reason.trim());
+  };
+
+  return (
+    <section className={`duplicate-review-panel ${isConfirmed ? "duplicate-review-confirmed" : "duplicate-review-possible"}`} role={isConfirmed ? "alert" : "region"} aria-label="Duplicate invoice review">
+      <div className="duplicate-review-heading">
+        <span className="duplicate-review-mark"><Icon name={isConfirmed ? "alert" : "history"} size={17} /></span>
+        <div>
+          <strong>{isConfirmed ? "Confirmed duplicate" : reviewed ? "Possible match reviewed" : "Possible duplicate match"}</strong>
+          <p>{isConfirmed
+            ? "This invoice matches a saved invoice by invoice number and GSTIN. Finance submission is blocked."
+            : reviewed
+              ? `Reviewed as a separate invoice. Reason: ${record.duplicateReviewReason}`
+              : "Review the matching invoice before submitting. A possible match cannot be submitted until you record a reason."}</p>
+        </div>
+      </div>
+      {matches.length > 0 && (
+        <div className="duplicate-match-list">
+          {matches.map((match) => (
+            <article className="duplicate-match-card" key={match.invoice_id}>
+              <div><span>Saved invoice</span><strong>{match.invoice_number || `Invoice ${match.invoice_id}`}</strong></div>
+              <div><span>Vendor</span><strong>{match.vendor_name || "—"}</strong></div>
+              <div><span>GSTIN</span><strong>{match.vendor_gstin || "Unavailable"}</strong></div>
+              <small>Record #{match.invoice_id} · {match.submission_in_progress ? "Submission in progress" : match.submission_status === "submitted" ? "Submitted to finance" : "Not submitted"} · {match.evidence.join(" · ").replaceAll("_", " ")}</small>
+            </article>
+          ))}
+        </div>
+      )}
+      {!isConfirmed && !reviewed && (
+        record.id ? (
+          <form className="duplicate-review-form" onSubmit={submitReview}>
+            <label htmlFor="duplicate-review-reason">Why is this a different invoice?</label>
+            <textarea id="duplicate-review-reason" value={reason} onChange={(event) => setReason(event.target.value)} minLength={5} maxLength={500} required placeholder="Add the reason for marking these records as distinct" />
+            <div className="duplicate-review-actions">
+              {error && <span role="alert">{error}</span>}
+              <button className="button button-secondary" type="submit" disabled={reviewing || reason.trim().length < 5}>
+                {reviewing ? "Saving review…" : "Confirm this is a different invoice"}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <p className="duplicate-review-save-note">Save this invoice to record your review decision.</p>
+        )
+      )}
+    </section>
+  );
+}
+
+function InvoiceActivityTimeline({ invoiceId, reloadKey }) {
+  const [events, setEvents] = useState([]);
+  const [loading, setLoading] = useState(Boolean(invoiceId));
+  const [error, setError] = useState("");
+  const [retryCount, setRetryCount] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!invoiceId) {
+      return () => { cancelled = true; };
+    }
+
+    const timer = window.setTimeout(() => {
+      setLoading(true);
+      setError("");
+      axios.get(`${API_BASE_URL}/api/invoices/${invoiceId}/audit`)
+        .then((response) => { if (!cancelled) setEvents(response.data); })
+        .catch((requestError) => { if (!cancelled) setError(getApiErrorMessage(requestError)); })
+        .finally(() => { if (!cancelled) setLoading(false); });
+    }, 0);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [invoiceId, reloadKey, retryCount]);
+
+  if (!invoiceId) {
+    return (
+      <section className="panel activity-panel" aria-labelledby="activity-title">
+        <div className="panel-heading"><div><h2 id="activity-title">Invoice activity</h2><p>Recorded changes and processing events</p></div></div>
+        <div className="activity-feedback">Save this invoice to begin its activity timeline.</div>
+      </section>
+    );
+  }
+
+  return (
+    <section className="panel activity-panel" aria-labelledby="activity-title">
+      <div className="panel-heading"><div><h2 id="activity-title">Invoice activity</h2><p>Recorded changes and processing events</p></div></div>
+      {error ? (
+        <div className="activity-feedback activity-error" role="alert"><span>{error}</span><button className="text-button" onClick={() => setRetryCount((count) => count + 1)}>Try again</button></div>
+      ) : loading ? (
+        <div className="loading-state"><span className="spinner spinner-dark" /><span>Loading invoice activity…</span></div>
+      ) : events.length === 0 ? (
+        <div className="activity-feedback">No activity recorded yet.</div>
+      ) : (
+        <ol className="activity-timeline">
+          {events.map((event) => (
+            <li className="activity-event" key={event.id}>
+              <span className="activity-event-marker" />
+              <div className="activity-event-content">
+                <div className="activity-event-header"><strong>{event.description}</strong><time dateTime={event.timestamp}>{formatTimestamp(event.timestamp)}</time></div>
+                {event.details?.changed_fields && (
+                  <ul className="activity-changes">
+                    {Object.entries(event.details.changed_fields).map(([field, change]) => (
+                      <li key={field}><span>{field.replaceAll("_", " ")}</span><code>{String(change.old ?? "—")} → {String(change.new ?? "—")}</code></li>
+                    ))}
+                  </ul>
+                )}
+                {event.details?.reason && <p className="activity-event-note">Reason: {event.details.reason}</p>}
+              </div>
+            </li>
+          ))}
+        </ol>
+      )}
+    </section>
   );
 }
 
