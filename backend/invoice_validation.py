@@ -1,99 +1,75 @@
-
+import math
 import re
 from datetime import date
 
 
+REQUIRED_FIELDS = (
+    "invoice_number",
+    "invoice_date",
+    "vendor_name",
+    "customer_name",
+    "subtotal",
+    "cgst",
+    "sgst",
+    "total_amount",
+)
+AMOUNT_FIELDS = ("subtotal", "cgst", "sgst", "igst", "total_amount")
+GSTIN_PATTERN = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
+
+
 def validate_invoice(invoice):
-    """
-    Validate extracted invoice fields using deterministic rules.
-    Returns validation status and a list of issues.
-    """
+    """Validate an extracted or corrected invoice using deterministic rules."""
 
     issues = []
 
-    # Required fields
-    required_fields = [
-        "invoice_number",
-        "invoice_date",
-        "vendor_name",
-        "total_amount"
-    ]
-
-    for field in required_fields:
-        if not invoice.get(field):
+    for field in REQUIRED_FIELDS:
+        value = invoice.get(field)
+        if value is None or (isinstance(value, str) and not value.strip()):
             issues.append(f"Missing required field: {field}")
 
-    # Validate invoice date format
     invoice_date = invoice.get("invoice_date")
-
-    if invoice_date:
+    if invoice_date is not None and str(invoice_date).strip():
         try:
-            date.fromisoformat(invoice_date)
+            parsed_date = date.fromisoformat(invoice_date)
+            if parsed_date.isoformat() != invoice_date:
+                raise ValueError("date must use YYYY-MM-DD format")
         except (ValueError, TypeError):
-            issues.append(
-                "Invoice date must be in YYYY-MM-DD format"
-            )
+            issues.append("Invoice date must be a valid date in YYYY-MM-DD format")
 
-    # Validate GSTIN format when provided
     gstin = invoice.get("vendor_gstin")
-
-    if gstin:
-        gstin_pattern = (
-            r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]"
-            r"[1-9A-Z]Z[0-9A-Z]$"
-        )
-
-        if not re.match(gstin_pattern, gstin):
+    if gstin is not None and str(gstin).strip():
+        if not GSTIN_PATTERN.fullmatch(str(gstin).strip().upper()):
             issues.append("Vendor GSTIN format is invalid")
 
-    # Validate amounts are non-negative
-    amount_fields = [
-        "subtotal",
-        "cgst",
-        "sgst",
-        "igst",
-        "total_amount"
-    ]
-
-    for field in amount_fields:
+    valid_amounts = {}
+    for field in AMOUNT_FIELDS:
         value = invoice.get(field)
+        if value is None:
+            if field in REQUIRED_FIELDS:
+                continue
+            valid_amounts[field] = 0.0
+            continue
 
-        if value is not None:
-            if not isinstance(value, (int, float)):
-                issues.append(
-                    f"{field} must be a number"
-                )
-            elif value < 0:
-                issues.append(
-                    f"{field} cannot be negative"
-                )
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            issues.append(f"{field} must be a number")
+        elif not math.isfinite(value):
+            issues.append(f"{field} must be a finite number")
+        elif value < 0:
+            issues.append(f"{field} cannot be negative")
+        else:
+            valid_amounts[field] = float(value)
 
-    # Check total amount when all components are available
-    subtotal = invoice.get("subtotal")
-    cgst = invoice.get("cgst")
-    sgst = invoice.get("sgst")
-    igst = invoice.get("igst")
-    total = invoice.get("total_amount")
-
-    if (
-        subtotal is not None
-        and cgst is not None
-        and sgst is not None
-        and total is not None
-    ):
+    required_amounts_are_valid = all(
+        field in valid_amounts for field in ("subtotal", "cgst", "sgst", "total_amount")
+    )
+    if required_amounts_are_valid and "igst" in valid_amounts:
         expected_total = (
-            subtotal
-            + cgst
-            + sgst
-            + (igst or 0)
+            valid_amounts["subtotal"]
+            + valid_amounts["cgst"]
+            + valid_amounts["sgst"]
+            + valid_amounts["igst"]
         )
+        if abs(expected_total - valid_amounts["total_amount"]) > 0.01:
+            issues.append("Invoice total does not match subtotal and taxes")
 
-        if abs(expected_total - total) > 1:
-            issues.append(
-                "Invoice total does not match subtotal and taxes"
-            )
-
-    return {
-        "is_valid": len(issues) == 0,
-        "issues": issues
-    }
+    return {"is_valid": not issues, "issues": issues}
