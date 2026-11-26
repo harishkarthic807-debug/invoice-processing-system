@@ -13,6 +13,9 @@ venv/
 
 # Invoice files
 backend/uploads/
+backend/*.db
+backend/*.db-shm
+backend/*.db-wal
 backend/sample_invoice.jpg
 backend/sample_invoice.png
 
