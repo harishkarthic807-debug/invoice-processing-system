@@ -1,8 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import axios from "axios";
 import "./App.css";
-
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
+import {
+  API_BASE_URL,
+  getApiErrorMessage,
+  invoiceApi as axios,
+  mapInvoiceFields,
+  normalizeApiRecord,
+  toFinancePayload,
+  toInvoiceRecordPayload,
+} from "./invoiceApi";
 
 const invoiceFields = [
   { name: "invoiceNumber", label: "Invoice number", type: "text", required: true },
@@ -91,56 +97,21 @@ function validateInvoice(values) {
   return errors;
 }
 
-function mapInvoiceFields(structured) {
-  return {
-    invoiceNumber: structured.invoice_number ?? "",
-    invoiceDate: structured.invoice_date ?? "",
-    vendorName: structured.vendor_name ?? "",
-    vendorGstin: structured.vendor_gstin ?? "",
-    customerName: structured.customer_name ?? "",
-    subtotal: structured.subtotal == null ? "" : String(structured.subtotal),
-    cgst: structured.cgst == null ? "" : String(structured.cgst),
-    sgst: structured.sgst == null ? "" : String(structured.sgst),
-    igst: structured.igst == null ? "" : String(structured.igst),
-    totalAmount: structured.total_amount == null ? "" : String(structured.total_amount),
-  };
-}
-
-function toFinancePayload(values) {
-  return {
-    invoice_number: values.invoiceNumber.trim(),
-    invoice_date: values.invoiceDate,
-    vendor_name: values.vendorName.trim(),
-    vendor_gstin: values.vendorGstin.trim() || null,
-    customer_name: values.customerName.trim(),
-    subtotal: Number(values.subtotal),
-    cgst: Number(values.cgst),
-    sgst: Number(values.sgst),
-    igst: String(values.igst).trim() === "" ? null : Number(values.igst),
-    total_amount: Number(values.totalAmount),
-  };
-}
-
-function getApiErrorMessage(error) {
-  const detail = error.response?.data?.detail;
-  if (typeof detail === "string") return detail;
-  if (Array.isArray(detail)) return detail.map((issue) => issue.msg).filter(Boolean).join(" ");
-  if (detail?.issues) return `${detail.message || "Request failed"}: ${detail.issues.join("; ")}`;
-  if (detail?.message) return detail.message;
-  return error.message || "The request failed. Please try again.";
-}
-
 function getRecordStatus(record) {
-  if (record.submissionResult) return "Submitted";
-  if (record.savedInvoice) return "Validated";
-  return validateInvoice(record.editedInvoice).length === 0 ? "Ready to validate" : "Needs review";
+  if (record.isDirty || !record.id) return "Unsaved changes";
+  if (record.submissionStatus === "submitted") return "Submitted";
+  return record.validationStatus === "valid" ? "Validated" : "Needs review";
 }
 
 function getStatusClass(status) {
   if (status === "Submitted") return "badge-submitted";
   if (status === "Validated") return "badge-validated";
-  if (status === "Ready to validate") return "badge-ready";
+  if (status === "Unsaved changes") return "badge-unsaved";
   return "badge-review";
+}
+
+function getSubmissionStatusClass(status) {
+  return status === "submitted" ? "badge-submitted" : "badge-not-submitted";
 }
 
 function formatCurrency(value) {
@@ -206,6 +177,7 @@ function Icon({ name, size = 18 }) {
     file: <><path d="M7 3.75h7l4 4V20a1 1 0 0 1-1 1H7a2 2 0 0 1-2-2V5.75a2 2 0 0 1 2-2Z" /><path d="M14 4v4h4" /></>,
     check: <path d="m5 12.5 4.2 4.2L19.5 6.5" />,
     alert: <><path d="M12 3.5 21 20H3L12 3.5Z" /><path d="M12 9v4.5m0 3h.01" /></>,
+    search: <><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.5 4.5" /></>,
     arrow: <><path d="M5 12h14m-6-6 6 6-6 6" /></>,
     menu: <><path d="M4 7h16M4 12h16M4 17h16" /></>,
     close: <><path d="m6 6 12 12M18 6 6 18" /></>,
@@ -235,8 +207,8 @@ function InvoiceTable({ records, onOpen, onEmpty, compact = false }) {
     return (
       <div className="empty-state compact-empty">
         <span className="empty-icon"><Icon name="empty" size={21} /></span>
-        <h3>No invoices in this session</h3>
-        <p>Processed invoices will appear here while this page remains open.</p>
+        <h3>No saved invoices yet</h3>
+        <p>Saved invoices from your database will appear here.</p>
         {onEmpty && <button className="text-button" onClick={onEmpty}>Upload an invoice <Icon name="arrow" size={15} /></button>}
       </div>
     );
@@ -251,7 +223,8 @@ function InvoiceTable({ records, onOpen, onEmpty, compact = false }) {
             <th>Vendor</th>
             <th>Invoice date</th>
             <th className="align-right">Amount</th>
-            <th>Status</th>
+            <th>Validation</th>
+            <th>Finance</th>
             <th><span className="visually-hidden">Action</span></th>
           </tr>
         </thead>
@@ -259,7 +232,7 @@ function InvoiceTable({ records, onOpen, onEmpty, compact = false }) {
           {records.map((record) => {
             const status = getRecordStatus(record);
             return (
-              <tr key={record.id}>
+              <tr key={record.localKey}>
                 <td>
                   <span className="table-primary">{record.editedInvoice.invoiceNumber || "Invoice pending"}</span>
                   <span className="table-secondary">{record.fileName}</span>
@@ -268,8 +241,9 @@ function InvoiceTable({ records, onOpen, onEmpty, compact = false }) {
                 <td>{formatDate(record.editedInvoice.invoiceDate)}</td>
                 <td className="align-right amount-cell">{formatCurrency(record.editedInvoice.totalAmount)}</td>
                 <td><span className={`status-badge ${getStatusClass(status)}`}><span />{status}</span></td>
+                <td><span className={`status-badge ${getSubmissionStatusClass(record.submissionStatus)}`}><span />{record.submissionStatus === "submitted" ? "Submitted" : "Not submitted"}</span></td>
                 <td className="table-action-cell">
-                  <button className="table-action" onClick={() => onOpen(record.id)} aria-label={`Review ${record.editedInvoice.invoiceNumber || record.fileName}`}>
+                  <button className="table-action" onClick={() => onOpen(record)} aria-label={`View ${record.editedInvoice.invoiceNumber || record.fileName}`}>
                     <Icon name="arrow" size={16} />
                   </button>
                 </td>
@@ -286,22 +260,62 @@ function App() {
   const [page, setPage] = useState("dashboard");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [records, setRecords] = useState([]);
+  const [recentRecords, setRecentRecords] = useState([]);
+  const [dashboardStats, setDashboardStats] = useState(null);
+  const [dashboardLoading, setDashboardLoading] = useState(true);
+  const [dashboardError, setDashboardError] = useState("");
+  const [databaseAvailable, setDatabaseAvailable] = useState(null);
+  const [dashboardReloadKey, setDashboardReloadKey] = useState(0);
+  const [historyReloadKey, setHistoryReloadKey] = useState(0);
   const [activeRecordId, setActiveRecordId] = useState(null);
   const [file, setFile] = useState(null);
   const [filePreview, setFilePreview] = useState("");
   const [isDragging, setIsDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [savingRecordId, setSavingRecordId] = useState(null);
   const [submitting, setSubmitting] = useState(false);
   const [submittingRecordId, setSubmittingRecordId] = useState(null);
   const fileInputRef = useRef(null);
   const selectedPreviewRef = useRef(null);
   const recordPreviewUrls = useRef(new Set());
   const uploadInProgress = useRef(false);
+  const saveInProgress = useRef(false);
   const submissionInProgress = useRef(false);
 
-  const activeRecord = records.find((record) => record.id === activeRecordId) || null;
+  const activeRecord = records.find((record) => record.localKey === activeRecordId) || null;
   const activeErrors = activeRecord ? validateInvoice(activeRecord.editedInvoice) : [];
+
+  const refreshDashboard = () => {
+    setDashboardLoading(true);
+    setDashboardError("");
+    setDashboardReloadKey((current) => current + 1);
+  };
+
+  const refreshHistory = () => setHistoryReloadKey((current) => current + 1);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    Promise.all([
+      axios.get(`${API_BASE_URL}/api/invoices/stats`),
+      axios.get(`${API_BASE_URL}/api/invoices`, { params: { limit: 5, offset: 0 } }),
+    ]).then(([statsResponse, invoicesResponse]) => {
+      if (cancelled) return;
+      setDashboardStats(statsResponse.data);
+      setRecentRecords(invoicesResponse.data.items.map((record) => normalizeApiRecord(record)));
+      setDatabaseAvailable(true);
+    }).catch((error) => {
+      if (cancelled) return;
+      setDashboardError(getApiErrorMessage(error));
+      setDatabaseAvailable(false);
+    }).finally(() => {
+      if (!cancelled) setDashboardLoading(false);
+    });
+
+    return () => { cancelled = true; };
+  }, [dashboardReloadKey]);
 
   useEffect(() => () => {
     if (selectedPreviewRef.current) URL.revokeObjectURL(selectedPreviewRef.current);
@@ -313,9 +327,9 @@ function App() {
     setMobileNavOpen(false);
   };
 
-  const updateRecord = (recordId, changes) => {
+  const updateRecord = (localKey, changes) => {
     setRecords((current) => current.map((record) => (
-      record.id === recordId ? { ...record, ...changes } : record
+      record.localKey === localKey ? { ...record, ...changes } : record
     )));
   };
 
@@ -371,19 +385,29 @@ function App() {
       const recordPreview = URL.createObjectURL(file);
       recordPreviewUrls.current.add(recordPreview);
       const record = {
-        id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        id: null,
+        localKey: `draft-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`}`,
+        sourceFilename: response.data.filename || file.name,
         fileName: response.data.filename || file.name,
         uploadedAt: new Date().toISOString(),
         previewUrl: recordPreview,
         invoiceResponse: response.data,
         editedInvoice: mapInvoiceFields(structured),
+        persistedInvoiceSnapshot: null,
         savedInvoice: null,
+        validationStatus: response.data.validation?.is_valid ? "valid" : "needs_review",
+        validationIssues: response.data.validation?.issues || [],
+        submissionStatus: "not_submitted",
+        submissionId: null,
         submissionResult: null,
         submissionError: "",
+        saveError: "",
+        saveMessage: "",
+        isDirty: true,
       };
 
       setRecords((current) => [record, ...current]);
-      setActiveRecordId(record.id);
+      setActiveRecordId(record.localKey);
       if (selectedPreviewRef.current) URL.revokeObjectURL(selectedPreviewRef.current);
       selectedPreviewRef.current = null;
       setFile(null);
@@ -398,47 +422,94 @@ function App() {
   };
 
   const handleFieldChange = (event) => {
-    if (!activeRecord || activeRecord.submissionResult) return;
+    if (!activeRecord || activeRecord.submissionStatus === "submitted") return;
     const { name, value } = event.target;
-    updateRecord(activeRecord.id, {
+    updateRecord(activeRecord.localKey, {
       editedInvoice: { ...activeRecord.editedInvoice, [name]: value },
       savedInvoice: null,
-      submissionResult: null,
+      isDirty: true,
+      saveError: "",
+      saveMessage: "",
       submissionError: "",
     });
   };
 
-  const handleSaveChanges = () => {
-    if (!activeRecord || activeRecord.submissionResult || submitting) return;
-    const errors = validateInvoice(activeRecord.editedInvoice);
-    updateRecord(activeRecord.id, {
-      savedInvoice: errors.length === 0 ? { ...activeRecord.editedInvoice } : null,
-    });
+  const handleSaveChanges = async () => {
+    if (!activeRecord || activeRecord.submissionStatus === "submitted" || saveInProgress.current || submitting) return;
+
+    const localKey = activeRecord.localKey;
+    const payload = toInvoiceRecordPayload(activeRecord.editedInvoice, activeRecord.sourceFilename);
+    saveInProgress.current = true;
+    setSaving(true);
+    setSavingRecordId(localKey);
+    updateRecord(localKey, { saveError: "", saveMessage: "", savedInvoice: null });
+
+    try {
+      const response = activeRecord.id
+        ? await axios.put(`${API_BASE_URL}/api/invoices/${activeRecord.id}`, payload)
+        : await axios.post(`${API_BASE_URL}/api/invoices`, payload, {
+          headers: { "Idempotency-Key": activeRecord.localKey },
+        });
+      const persisted = normalizeApiRecord(response.data, {
+        localKey,
+        previewUrl: activeRecord.previewUrl,
+        invoiceResponse: activeRecord.invoiceResponse,
+      });
+      const errors = validateInvoice(persisted.editedInvoice);
+      const readyToSubmit = errors.length === 0 && persisted.validationStatus === "valid";
+      updateRecord(localKey, {
+        ...persisted,
+        savedInvoice: readyToSubmit ? { ...persisted.editedInvoice } : null,
+        saveMessage: readyToSubmit
+          ? "Invoice saved to history and validated."
+          : "Invoice saved to history, but it still needs review.",
+      });
+      setDatabaseAvailable(true);
+      refreshDashboard();
+      refreshHistory();
+    } catch (error) {
+      updateRecord(localKey, { saveError: getApiErrorMessage(error), savedInvoice: null, saveMessage: "" });
+    } finally {
+      saveInProgress.current = false;
+      setSavingRecordId(null);
+      setSaving(false);
+    }
   };
 
   const handleSubmitToFinance = async () => {
-    if (!activeRecord || activeRecord.submissionResult || submissionInProgress.current || submitting) return;
-    if (!activeRecord.savedInvoice) return;
+    if (!activeRecord || activeRecord.submissionStatus === "submitted" || submissionInProgress.current || submitting) return;
+    if (!activeRecord.id || activeRecord.isDirty || !activeRecord.savedInvoice) return;
 
     const errors = validateInvoice(activeRecord.savedInvoice);
     if (errors.length > 0) {
-      updateRecord(activeRecord.id, { savedInvoice: null });
+      updateRecord(activeRecord.localKey, { savedInvoice: null });
       return;
     }
 
     submissionInProgress.current = true;
     setSubmitting(true);
-    setSubmittingRecordId(activeRecord.id);
-    updateRecord(activeRecord.id, { submissionError: "", submissionResult: null });
+    const localKey = activeRecord.localKey;
+    setSubmittingRecordId(localKey);
+    updateRecord(localKey, { submissionError: "" });
 
     try {
       const response = await axios.post(
         `${API_BASE_URL}/api/invoice/submit`,
         toFinancePayload(activeRecord.savedInvoice),
+        { headers: { "X-Invoice-ID": activeRecord.id } },
       );
-      updateRecord(activeRecord.id, { submissionResult: response.data, submissionError: "" });
+      updateRecord(localKey, {
+        submissionResult: response.data,
+        submissionStatus: "submitted",
+        submissionId: response.data.submission_id,
+        validationStatus: "valid",
+        validationIssues: [],
+        submissionError: "",
+      });
+      refreshDashboard();
+      refreshHistory();
     } catch (error) {
-      updateRecord(activeRecord.id, { submissionError: getApiErrorMessage(error) });
+      updateRecord(localKey, { submissionError: getApiErrorMessage(error) });
     } finally {
       submissionInProgress.current = false;
       setSubmittingRecordId(null);
@@ -446,22 +517,24 @@ function App() {
     }
   };
 
-  const openRecord = (recordId) => {
-    setActiveRecordId(recordId);
+  const openRecord = (record) => {
+    const existing = records.find((item) => item.id === record.id);
+    const selected = existing?.isDirty
+      ? existing
+      : existing
+        ? {
+          ...record,
+          localKey: existing.localKey,
+          previewUrl: existing.previewUrl || record.previewUrl,
+          invoiceResponse: existing.invoiceResponse || record.invoiceResponse,
+        }
+        : record;
+    setRecords((current) => current.some((item) => item.localKey === selected.localKey)
+      ? current.map((item) => item.localKey === selected.localKey ? selected : item)
+      : [selected, ...current]);
+    setActiveRecordId(selected.localKey);
     navigate("review");
   };
-
-  const processedCount = records.length;
-  const submittedCount = records.filter((record) => record.submissionResult).length;
-  const validatedCount = records.filter((record) => record.savedInvoice && !record.submissionResult).length;
-  const reviewCount = processedCount - submittedCount - validatedCount;
-
-  const dashboardStats = [
-    { label: "Processed this session", value: processedCount, icon: "file", note: "Invoices processed" },
-    { label: "Pending review", value: reviewCount, icon: "alert", note: "Awaiting validation" },
-    { label: "Validated", value: validatedCount, icon: "check", note: "Saved in this session" },
-    { label: "Submitted", value: submittedCount, icon: "arrow", note: "Sent to finance" },
-  ];
 
   const pageTitle = pageTitles[page] || pageTitles.dashboard;
 
@@ -486,7 +559,6 @@ function App() {
             >
               <Icon name={item.icon} size={18} />
               <span>{item.label}</span>
-              {item.id === "review" && records.length > 0 && <span className="nav-count">{records.length}</span>}
             </button>
           ))}
         </nav>
@@ -509,16 +581,19 @@ function App() {
         <header className="topbar">
           <button className="mobile-menu-button" onClick={() => setMobileNavOpen(true)} aria-label="Open navigation"><Icon name="menu" /></button>
           <div className="breadcrumbs"><span>Workspace</span><span className="breadcrumb-separator">/</span><strong>{pageTitle}</strong></div>
-          <div className="topbar-right"><span className="session-indicator"><span />Session data only</span><span className="topbar-avatar">AP</span></div>
+          <div className="topbar-right"><span className={`session-indicator ${databaseAvailable === false ? "storage-offline" : ""}`}><span />{databaseAvailable === null ? "Connecting to storage" : databaseAvailable ? "SQLite storage" : "Storage unavailable"}</span><span className="topbar-avatar">AP</span></div>
         </header>
 
         <main className="main-content">
           {page === "dashboard" && (
             <DashboardPage
-              records={records}
+              records={recentRecords}
               stats={dashboardStats}
+              loading={dashboardLoading}
+              error={dashboardError}
               onNavigate={navigate}
               onOpenRecord={openRecord}
+              onRetry={refreshDashboard}
             />
           )}
 
@@ -545,7 +620,8 @@ function App() {
               record={activeRecord}
               errors={activeErrors}
               submitting={submitting}
-              isSubmittingRecord={submittingRecordId === activeRecord?.id}
+              saving={saving && savingRecordId === activeRecord?.localKey}
+              isSubmittingRecord={submittingRecordId === activeRecord?.localKey}
               onNavigate={navigate}
               onFieldChange={handleFieldChange}
               onSave={handleSaveChanges}
@@ -555,10 +631,10 @@ function App() {
           )}
 
           {page === "history" && (
-            <HistoryPage records={records} onOpenRecord={openRecord} onNavigate={navigate} />
+            <HistoryPage reloadKey={historyReloadKey} onOpenRecord={openRecord} onNavigate={navigate} />
           )}
         </main>
-        <footer className="main-footer"><span>InvoiceFlow</span><span>Invoice data remains in this browser session.</span></footer>
+        <footer className="main-footer"><span>InvoiceFlow</span><span>Saved invoice records are stored in SQLite.</span></footer>
       </div>
     </div>
   );
@@ -577,20 +653,27 @@ function PageHeading({ eyebrow, title, description, action }) {
   );
 }
 
-function DashboardPage({ records, stats, onNavigate, onOpenRecord }) {
+function DashboardPage({ records, stats, loading, error, onNavigate, onOpenRecord, onRetry }) {
+  const statCards = [
+    { label: "Total invoices", value: stats?.total_invoices ?? "—", icon: "file", note: "Stored in database" },
+    { label: "Pending review", value: stats?.pending_review ?? "—", icon: "alert", note: "Needs validation" },
+    { label: "Validated", value: stats?.validated ?? "—", icon: "check", note: "Passed validation" },
+    { label: "Submitted", value: stats?.submitted ?? "—", icon: "arrow", note: "Sent to finance" },
+  ];
+
   return (
     <div className="page-view dashboard-page">
       <PageHeading
         eyebrow="Overview"
         title="Invoice operations"
-        description="A clear view of the invoices processed in this session."
+        description="A current view of invoice processing and finance submission activity."
         action={<button className="button button-primary" onClick={() => onNavigate("upload")}><Icon name="upload" size={17} />Upload invoice</button>}
       />
 
-      <div className="session-notice"><span className="notice-mark"><Icon name="spark" size={15} /></span><span>These metrics reflect this open session. Persistent dashboard statistics are not available from the backend.</span></div>
+      <div className="session-notice"><span className="notice-mark"><Icon name="spark" size={15} /></span><span>Dashboard metrics and recent invoices are loaded from the persistent invoice database.</span></div>
 
       <section className="stats-grid" aria-label="Invoice metrics">
-        {stats.map((stat, index) => (
+        {statCards.map((stat, index) => (
           <article className="stat-card" key={stat.label}>
             <div className={`stat-icon stat-icon-${index}`}><Icon name={stat.icon} size={18} /></div>
             <div className="stat-label">{stat.label}</div>
@@ -600,12 +683,18 @@ function DashboardPage({ records, stats, onNavigate, onOpenRecord }) {
         ))}
       </section>
 
+      {error && <div className="inline-alert dashboard-alert" role="alert"><Icon name="alert" size={17} /><span>Invoice statistics could not be loaded: {error}</span><button className="text-button" onClick={onRetry}>Retry</button></div>}
+
       <section className="panel recent-panel">
         <div className="panel-heading">
-          <div><h2>Recent invoices</h2><p>Invoices processed in the current browser session</p></div>
-          <button className="quiet-button" onClick={() => onNavigate("history")}>View session history <Icon name="arrow" size={15} /></button>
+          <div><h2>Recent invoices</h2><p>Latest saved invoice records</p></div>
+          <button className="quiet-button" onClick={() => onNavigate("history")}>View all invoices <Icon name="arrow" size={15} /></button>
         </div>
-        <InvoiceTable records={records.slice(0, 5)} onOpen={onOpenRecord} onEmpty={() => onNavigate("upload")} compact />
+        {loading && records.length === 0 ? (
+          <div className="loading-state"><span className="spinner spinner-dark" /><span>Loading invoice records…</span></div>
+        ) : (
+          <InvoiceTable records={records} onOpen={onOpenRecord} onEmpty={() => onNavigate("upload")} compact />
+        )}
       </section>
 
     </div>
@@ -664,7 +753,7 @@ function UploadPage({
   );
 }
 
-function ReviewPage({ record, errors, submitting, isSubmittingRecord, onNavigate, onFieldChange, onSave, onSubmit, onHistory }) {
+function ReviewPage({ record, errors, submitting, saving, isSubmittingRecord, onNavigate, onFieldChange, onSave, onSubmit, onHistory }) {
   if (!record) {
     return (
       <div className="page-view review-page">
@@ -681,7 +770,11 @@ function ReviewPage({ record, errors, submitting, isSubmittingRecord, onNavigate
   }
 
   const status = getRecordStatus(record);
-  const saved = Boolean(record.savedInvoice);
+  const saved = Boolean(record.savedInvoice && !record.isDirty && record.id);
+  const validationIssues = errors.length > 0
+    ? errors
+    : !record.isDirty ? record.validationIssues : [];
+  const hasValidationIssues = validationIssues.length > 0 || (!record.isDirty && record.validationStatus === "needs_review");
   const extractionIssues = record.invoiceResponse?.validation?.issues || [];
 
   return (
@@ -701,10 +794,14 @@ function ReviewPage({ record, errors, submitting, isSubmittingRecord, onNavigate
       <div className="review-grid">
         <section className="panel document-panel">
           <div className="panel-heading document-panel-heading"><div><h2>Source document</h2><p>Uploaded {formatTimestamp(record.uploadedAt)}</p></div><span className="document-type">IMAGE</span></div>
-          <div className="document-image-frame">
-            <img src={record.previewUrl} alt={`Uploaded invoice ${record.fileName}`} />
-          </div>
-          <div className="document-file-meta"><span className="file-type-icon"><Icon name="file" size={16} /></span><div><strong>{record.fileName}</strong><span>Original uploaded image</span></div></div>
+          {record.previewUrl ? (
+            <div className="document-image-frame">
+              <img src={record.previewUrl} alt={`Uploaded invoice ${record.fileName}`} />
+            </div>
+          ) : (
+            <div className="document-unavailable"><span className="empty-icon"><Icon name="file" size={22} /></span><strong>Image preview unavailable</strong><p>Saved history records contain invoice fields and statuses, without an image preview.</p></div>
+          )}
+          <div className="document-file-meta"><span className="file-type-icon"><Icon name="file" size={16} /></span><div><strong>{record.fileName}</strong><span>{record.previewUrl ? "Uploaded image" : "Filename saved; no history preview"}</span></div></div>
           {Array.isArray(record.invoiceResponse?.extracted_text) && record.invoiceResponse.extracted_text.length > 0 && (
             <details className="ocr-details">
               <summary>View extracted OCR text <span>{record.invoiceResponse.extracted_text.length} lines</span></summary>
@@ -714,7 +811,7 @@ function ReviewPage({ record, errors, submitting, isSubmittingRecord, onNavigate
         </section>
 
         <section className="panel form-panel">
-          <div className="form-panel-heading"><div><h2>Invoice details</h2><p>Check every field against the source document.</p></div><div className={`validation-summary ${errors.length ? "validation-summary-warning" : "validation-summary-success"}`}><span className="validation-summary-icon"><Icon name={errors.length ? "alert" : "check"} size={15} /></span><span><strong>{errors.length ? "Needs review" : saved ? "Validated" : "No issues found"}</strong><small>{errors.length ? `${errors.length} ${errors.length === 1 ? "issue" : "issues"}` : saved ? "Ready for finance" : "Save to confirm"}</small></span></div></div>
+          <div className="form-panel-heading"><div><h2>Invoice details</h2><p>Check every field against the source document.</p></div><div className={`validation-summary ${hasValidationIssues ? "validation-summary-warning" : "validation-summary-success"}`}><span className="validation-summary-icon"><Icon name={hasValidationIssues ? "alert" : "check"} size={15} /></span><span><strong>{hasValidationIssues ? "Needs review" : saved ? "Validated" : "No issues found"}</strong><small>{hasValidationIssues ? `${validationIssues.length || 1} ${validationIssues.length === 1 ? "issue" : "issues"}` : saved ? "Ready for finance" : "Save to confirm"}</small></span></div></div>
 
           <div className="form-fields">
             {invoiceFields.map((field) => {
@@ -742,19 +839,21 @@ function ReviewPage({ record, errors, submitting, isSubmittingRecord, onNavigate
             })}
           </div>
 
-          <div className={`validation-issues ${errors.length ? "has-issues" : ""}`} aria-live="polite">
-            <div className="validation-issues-heading"><div className="validation-issues-icon"><Icon name={errors.length ? "alert" : "check"} size={16} /></div><div><strong>{errors.length ? "Review required fields" : "Validation checks"}</strong><span>{errors.length ? `${errors.length} issue${errors.length === 1 ? "" : "s"} need attention` : "Required fields, amount totals, date, and GSTIN"}</span></div></div>
-            {errors.length > 0 && <ul>{errors.map((message) => <li key={message}>{message}</li>)}</ul>}
-            {errors.length === 0 && extractionIssues.length > 0 && <p className="original-extraction-note">The original OCR result reported {extractionIssues.length} issue{extractionIssues.length === 1 ? "" : "s"}. The corrected values now pass the current checks.</p>}
+          <div className={`validation-issues ${hasValidationIssues ? "has-issues" : ""}`} aria-live="polite">
+            <div className="validation-issues-heading"><div className="validation-issues-icon"><Icon name={hasValidationIssues ? "alert" : "check"} size={16} /></div><div><strong>{hasValidationIssues ? "Review required fields" : "Validation checks"}</strong><span>{hasValidationIssues ? `${validationIssues.length || 1} issue${validationIssues.length === 1 ? "" : "s"} need attention` : "Required fields, amount totals, date, and GSTIN"}</span></div></div>
+            {validationIssues.length > 0 && <ul>{validationIssues.map((message) => <li key={message}>{message}</li>)}</ul>}
+            {!hasValidationIssues && extractionIssues.length > 0 && <p className="original-extraction-note">The original OCR result reported {extractionIssues.length} issue{extractionIssues.length === 1 ? "" : "s"}. The corrected values now pass the current checks.</p>}
           </div>
 
           <div className="form-actions">
-            <button className="button button-secondary" onClick={onSave} disabled={submitting || Boolean(record.submissionResult)}>{saved ? <><Icon name="check" size={16} />Changes validated</> : "Save changes"}</button>
-            <button className="button button-primary" onClick={onSubmit} disabled={!saved || errors.length > 0 || submitting || Boolean(record.submissionResult)}>
-              {isSubmittingRecord ? <><span className="spinner" />Submitting…</> : <>Submit to finance <Icon name="arrow" size={16} /></>}
+            <button className="button button-secondary" onClick={onSave} disabled={submitting || saving || record.submissionStatus === "submitted"}>{saving ? <><span className="spinner spinner-dark" />Saving…</> : saved ? <><Icon name="check" size={16} />Changes saved</> : "Save changes"}</button>
+            <button className="button button-primary" onClick={onSubmit} disabled={!saved || errors.length > 0 || submitting || saving || record.submissionStatus === "submitted"}>
+              {isSubmittingRecord ? <><span className="spinner" />Submitting…</> : record.submissionStatus === "submitted" ? <>Submitted <Icon name="check" size={16} /></> : <>Submit to finance <Icon name="arrow" size={16} /></>}
             </button>
           </div>
-          <p className="save-disclaimer">Save validates this invoice in the current session. Drafts are not stored on the server.</p>
+          <p className="save-disclaimer">Save persists invoice fields and validation results to SQLite. Uploaded image files are not retained in the database.</p>
+          {record.saveMessage && <div className="save-confirmation" role="status"><Icon name="check" size={16} /><span>{record.saveMessage}</span></div>}
+          {record.saveError && <div className="inline-alert submission-alert" role="alert"><Icon name="alert" size={17} /><span>Could not save invoice: {record.saveError}</span></div>}
           {record.submissionError && <div className="inline-alert submission-alert" role="alert"><Icon name="alert" size={17} /><span>{record.submissionError}</span></div>}
           {record.submissionResult && (
             <div className="submission-result" role="status">
@@ -768,19 +867,75 @@ function ReviewPage({ record, errors, submitting, isSubmittingRecord, onNavigate
   );
 }
 
-function HistoryPage({ records, onOpenRecord, onNavigate }) {
+function HistoryPage({ reloadKey, onOpenRecord, onNavigate }) {
+  const limit = 10;
+  const [search, setSearch] = useState("");
+  const [validationFilter, setValidationFilter] = useState("");
+  const [submissionFilter, setSubmissionFilter] = useState("");
+  const [offset, setOffset] = useState(0);
+  const [result, setResult] = useState({ items: [], total: 0 });
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [retryCount, setRetryCount] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setLoading(true);
+      setError("");
+      const params = { limit, offset };
+      if (search.trim()) params.q = search.trim();
+      if (validationFilter) params.validation_status = validationFilter;
+      if (submissionFilter) params.submission_status = submissionFilter;
+
+      try {
+        const response = await axios.get(`${API_BASE_URL}/api/invoices`, { params });
+        if (!cancelled) {
+          setResult({ ...response.data, items: response.data.items.map((invoice) => normalizeApiRecord(invoice)) });
+        }
+      } catch (requestError) {
+        if (!cancelled) setError(getApiErrorMessage(requestError));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }, search ? 250 : 0);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [search, validationFilter, submissionFilter, offset, reloadKey, retryCount]);
+
+  const hasFilters = Boolean(search || validationFilter || submissionFilter);
+  const pageNumber = Math.floor(offset / limit) + 1;
+  const pageCount = Math.max(1, Math.ceil(result.total / limit));
+
   return (
     <div className="page-view history-page">
-      <PageHeading eyebrow="Workspace records" title="Invoice history" description="Review invoices processed during this open session." action={records.length > 0 && <button className="button button-primary" onClick={() => onNavigate("upload")}><Icon name="upload" size={16} />Upload invoice</button>} />
+      <PageHeading eyebrow="Workspace records" title="Invoice history" description="Search, filter, and review invoices saved in the database." action={<button className="button button-primary" onClick={() => onNavigate("upload")}><Icon name="upload" size={16} />Upload invoice</button>} />
       <section className="panel history-panel">
-        <div className="panel-heading history-panel-heading"><div><h2>Processed invoices</h2><p>{records.length ? `${records.length} invoice${records.length === 1 ? "" : "s"} in this session` : "No invoices have been processed in this session"}</p></div><span className="session-only-tag">SESSION ONLY</span></div>
-        {records.length > 0 ? (
-          <InvoiceTable records={records} onOpen={onOpenRecord} onEmpty={() => onNavigate("upload")} />
+        <div className="panel-heading history-panel-heading"><div><h2>Saved invoices</h2><p>{loading ? "Loading database records…" : `${result.total} invoice${result.total === 1 ? "" : "s"} found`}</p></div><span className="database-tag">SQLITE DATABASE</span></div>
+        <div className="history-controls">
+          <label className="history-search"><Icon name="search" size={17} /><input value={search} onChange={(event) => { setSearch(event.target.value); setOffset(0); }} placeholder="Search invoice number or vendor" aria-label="Search invoice number or vendor" /></label>
+          <label className="filter-select-label"><span>Validation</span><select value={validationFilter} onChange={(event) => { setValidationFilter(event.target.value); setOffset(0); }}><option value="">All statuses</option><option value="valid">Validated</option><option value="needs_review">Needs review</option></select></label>
+          <label className="filter-select-label"><span>Finance</span><select value={submissionFilter} onChange={(event) => { setSubmissionFilter(event.target.value); setOffset(0); }}><option value="">All statuses</option><option value="not_submitted">Not submitted</option><option value="submitted">Submitted</option></select></label>
+        </div>
+        {error ? (
+          <div className="history-feedback history-error" role="alert"><span className="empty-icon"><Icon name="alert" size={21} /></span><h3>Invoice history is unavailable</h3><p>{error}</p><button className="button button-secondary" onClick={() => setRetryCount((current) => current + 1)}>Try again</button></div>
+        ) : loading ? (
+          <div className="loading-state"><span className="spinner spinner-dark" /><span>Loading invoice history…</span></div>
+        ) : result.items.length > 0 ? (
+          <>
+            <InvoiceTable records={result.items} onOpen={onOpenRecord} />
+            <div className="pagination-bar"><span>Showing {offset + 1}–{Math.min(offset + result.items.length, result.total)} of {result.total}</span><div><button className="button button-secondary" onClick={() => setOffset(Math.max(0, offset - limit))} disabled={offset === 0}>Previous</button><span className="page-count">Page {pageNumber} of {pageCount}</span><button className="button button-secondary" onClick={() => setOffset(offset + limit)} disabled={offset + limit >= result.total}>Next</button></div></div>
+          </>
+        ) : hasFilters ? (
+          <div className="history-feedback"><span className="empty-icon"><Icon name="search" size={21} /></span><h3>No matching invoices</h3><p>Try another invoice number, vendor, or status filter.</p><button className="text-button" onClick={() => { setSearch(""); setValidationFilter(""); setSubmissionFilter(""); setOffset(0); }}>Clear filters</button></div>
         ) : (
           <div className="empty-state history-empty">
             <span className="empty-icon"><Icon name="history" size={23} /></span>
-            <h3>Your session history is empty</h3>
-            <p>Processed invoices appear here while this app session is open. Permanent invoice history is not available from the backend yet.</p>
+            <h3>No saved invoices yet</h3>
+            <p>Once you process and save an invoice, its details and status will be stored here.</p>
             <button className="button button-secondary" onClick={() => onNavigate("upload")}><Icon name="upload" size={16} />Upload an invoice</button>
           </div>
         )}

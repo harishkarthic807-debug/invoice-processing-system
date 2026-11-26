@@ -1,6 +1,8 @@
 
-from pydantic import BaseModel
-from typing import Optional
+from datetime import datetime
+from typing import Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class InvoiceData(BaseModel):
@@ -41,3 +43,39 @@ class FinanceSubmissionResponse(BaseModel):
     status: str
     message: str
     invoice_number: Optional[str] = None
+
+
+class InvoiceRecordCreate(InvoiceData):
+    source_filename: Optional[str] = None
+
+
+class InvoiceRecordUpdate(InvoiceData):
+    pass
+
+
+class InvoiceRecordResponse(InvoiceData):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    source_filename: Optional[str] = None
+    validation_status: Literal["valid", "needs_review"]
+    validation_issues: list[str] = Field(default_factory=list)
+    submission_status: Literal["not_submitted", "submitted"]
+    submission_id: Optional[str] = None
+    submission_message: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class InvoiceListResponse(BaseModel):
+    items: list[InvoiceRecordResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class InvoiceStatsResponse(BaseModel):
+    total_invoices: int
+    pending_review: int
+    validated: int
+    submitted: int

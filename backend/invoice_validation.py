@@ -1,6 +1,7 @@
 import math
 import re
 from datetime import date
+from decimal import Decimal
 
 
 REQUIRED_FIELDS = (
@@ -50,9 +51,9 @@ def validate_invoice(invoice):
             valid_amounts[field] = 0.0
             continue
 
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
             issues.append(f"{field} must be a number")
-        elif not math.isfinite(value):
+        elif not math.isfinite(float(value)):
             issues.append(f"{field} must be a finite number")
         elif value < 0:
             issues.append(f"{field} cannot be negative")
