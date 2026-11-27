@@ -85,6 +85,7 @@ def detect_duplicate_candidates(
             InvoiceRecord.invoice_number_compact == incoming_compact
         )
     query = db.query(InvoiceRecord).filter(invoice_match_filter)
+    query = query.filter(InvoiceRecord.archived_at.is_(None))
     if exclude_invoice_id is not None:
         query = query.filter(InvoiceRecord.id != exclude_invoice_id)
 

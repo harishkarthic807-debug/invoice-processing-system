@@ -67,6 +67,14 @@ class DuplicateReviewRequest(BaseModel):
     reason: str = Field(min_length=5, max_length=500)
 
 
+class DocumentReviewAcknowledgement(BaseModel):
+    page_count: int = Field(ge=1, le=20)
+    pages_reviewed: list[int] = Field(min_length=1, max_length=20)
+    warning_count: int = Field(ge=0, le=50)
+    conflict_fields: list[str] = Field(default_factory=list, max_length=10)
+    primary_copy_group_id: Optional[str] = Field(default=None, max_length=80)
+
+
 class InvoiceRecordCreate(InvoiceData):
     source_filename: Optional[str] = None
 
@@ -93,6 +101,7 @@ class InvoiceRecordResponse(InvoiceData):
     duplicate_reviewed_candidate_ids: list[int] = Field(default_factory=list)
     duplicate_review_reason: Optional[str] = None
     created_at: datetime
+    archived_at: Optional[datetime] = None
     updated_at: datetime
 
 
@@ -108,6 +117,7 @@ class InvoiceStatsResponse(BaseModel):
     pending_review: int
     validated: int
     submitted: int
+    duplicate_alerts: int
 
 
 class InvoiceAuditEventResponse(BaseModel):

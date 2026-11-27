@@ -3,10 +3,14 @@ import sys
 import tempfile
 import types
 import unittest
+from io import BytesIO
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
+
+import pypdfium2 as pdfium
+from PIL import Image
 
 
 _TEST_DIRECTORY = tempfile.TemporaryDirectory(prefix="invoice-history-tests-")
@@ -49,6 +53,23 @@ def valid_invoice(**changes):
     }
     invoice.update(changes)
     return invoice
+
+
+def make_image_bytes(image_format):
+    image = Image.new("RGB", (24, 24), color="white")
+    output = BytesIO()
+    image.save(output, format=image_format)
+    return output.getvalue()
+
+
+def make_pdf_bytes(page_count):
+    document = pdfium.PdfDocument.new()
+    for _ in range(page_count):
+        document.new_page(612, 792)
+    output = BytesIO()
+    document.save(output)
+    document.close()
+    return output.getvalue()
 
 
 class InvoicePersistenceApiTests(unittest.TestCase):
@@ -128,6 +149,83 @@ class InvoicePersistenceApiTests(unittest.TestCase):
         self.assertEqual(len(second_page["items"]), 1)
         self.assertNotEqual(first_page["items"][0]["id"], second_page["items"][0]["id"])
 
+    def test_archive_reviewed_invoice_hides_it_but_preserves_audit(self):
+        created = self.client.post("/api/invoices", json=valid_invoice()).json()
+        review = self.client.post(
+            f"/api/invoices/{created['id']}/document-review",
+            json={
+                "page_count": 1,
+                "pages_reviewed": [1],
+                "warning_count": 0,
+                "conflict_fields": [],
+                "primary_copy_group_id": "invoice-1-original",
+            },
+        )
+        self.assertEqual(review.status_code, 200)
+
+        archived = self.client.delete(f"/api/invoices/{created['id']}")
+        self.assertEqual(archived.status_code, 204)
+        self.assertEqual(self.client.get(f"/api/invoices/{created['id']}").status_code, 404)
+        self.assertEqual(self.client.get("/api/invoices").json()["total"], 0)
+        self.assertEqual(
+            self.client.get("/api/invoices/stats").json(),
+            {
+                "total_invoices": 0,
+                "pending_review": 0,
+                "validated": 0,
+                "submitted": 0,
+                "duplicate_alerts": 0,
+            },
+        )
+
+        events = self.client.get(f"/api/invoices/{created['id']}/audit")
+        self.assertEqual(events.status_code, 200)
+        event_types = [event["event_type"] for event in events.json()]
+        self.assertIn("document_reviewed", event_types)
+        self.assertIn("invoice_archived", event_types)
+        archived_records = self.client.get("/api/invoices", params={"include_archived": "true"}).json()
+        self.assertEqual(archived_records["total"], 1)
+        self.assertIsNotNone(archived_records["items"][0]["archived_at"])
+
+    def test_archive_nonexistent_invoice_returns_not_found(self):
+        response = self.client.delete("/api/invoices/99999")
+        self.assertEqual(response.status_code, 404)
+
+    def test_invoice_cannot_be_archived_during_finance_submission(self):
+        created = self.client.post("/api/invoices", json=valid_invoice()).json()
+        with SessionLocal() as session:
+            record = session.get(InvoiceRecord, created["id"])
+            record.submission_in_progress = True
+            session.commit()
+
+        response = self.client.delete(f"/api/invoices/{created['id']}")
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.client.get("/api/invoices").json()["total"], 1)
+
+    def test_archived_invoice_is_excluded_from_future_duplicate_checks(self):
+        original = self.client.post("/api/invoices", json=valid_invoice()).json()
+        self.assertEqual(self.client.delete(f"/api/invoices/{original['id']}").status_code, 204)
+
+        replacement = self.client.post("/api/invoices", json=valid_invoice()).json()
+        self.assertEqual(replacement["duplicate_status"], "no_duplicate")
+        self.assertEqual(replacement["duplicate_matches"], [])
+
+    def test_archiving_duplicate_rechecks_active_records_and_audits_change(self):
+        original = self.client.post("/api/invoices", json=valid_invoice()).json()
+        duplicate = self.client.post("/api/invoices", json=valid_invoice()).json()
+        self.assertEqual(duplicate["duplicate_status"], "confirmed_duplicate")
+        self.assertEqual(duplicate["duplicate_matches"][0]["invoice_id"], original["id"])
+
+        self.assertEqual(self.client.delete(f"/api/invoices/{original['id']}").status_code, 204)
+        refreshed = self.client.get(f"/api/invoices/{duplicate['id']}").json()
+        self.assertEqual(refreshed["duplicate_status"], "no_duplicate")
+        self.assertEqual(refreshed["duplicate_matches"], [])
+        event_types = [
+            event["event_type"]
+            for event in self.client.get(f"/api/invoices/{duplicate['id']}/audit").json()
+        ]
+        self.assertIn("duplicate_rechecked", event_types)
+
     def test_identifier_normalization(self):
         self.assertEqual(normalize_invoice_number("  inv-００7 / A "), "INV-007/A")
         self.assertEqual(normalize_invoice_number_compact("INV-007 / A"), "INV007A")
@@ -155,20 +253,369 @@ class InvoicePersistenceApiTests(unittest.TestCase):
         ).json()
         self.assertEqual(possible["duplicate_status"], "possible_duplicate")
         self.assertIn("vendor_name_match_without_two_gstins", possible["duplicate_matches"][0]["evidence"])
+        confirmed_filter = self.client.get("/api/invoices", params={"duplicate_status": "confirmed_duplicate"}).json()
+        possible_filter = self.client.get("/api/invoices", params={"duplicate_status": "possible_duplicate"}).json()
+        self.assertEqual([item["id"] for item in confirmed_filter["items"]], [same_vendor["id"]])
+        self.assertEqual([item["id"] for item in possible_filter["items"]], [possible["id"]])
+        self.assertEqual(self.client.get("/api/invoices/stats").json()["duplicate_alerts"], 2)
 
     def test_ocr_upload_returns_duplicate_evidence(self):
         self.client.post("/api/invoices", json=valid_invoice())
         with tempfile.TemporaryDirectory(prefix="invoice-ocr-upload-") as upload_directory:
-            with patch("main.UPLOAD_DIR", upload_directory), patch(
-                "main.extract_text", return_value=[{"text": "test"}]
+            with patch("tempfile.tempdir", upload_directory), patch(
+                "main.extract_document_text",
+                return_value=[
+                    {"text": "TAX INVOICE", "confidence": 0.98, "page_number": 1},
+                    {"text": "Invoice Number: INV-DB-001", "confidence": 0.98, "page_number": 1},
+                    {"text": "Vendor GSTIN: 33ABCDE1234F1Z5", "confidence": 0.98, "page_number": 1},
+                    {"text": "Invoice Date: 26-11-2026", "confidence": 0.98, "page_number": 1},
+                    {"text": "Grand Total: INR 1,180.00", "confidence": 0.98, "page_number": 1},
+                ],
             ), patch("main.extract_invoice_fields", return_value=valid_invoice()):
                 response = self.client.post(
                     "/api/invoice/upload",
-                    files={"file": ("duplicate.jpg", b"image bytes", "image/jpeg")},
+                    files={"file": ("duplicate.jpg", make_image_bytes("JPEG"), "image/jpeg")},
                 )
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["filename"], "duplicate.jpg")
         self.assertEqual(response.json()["duplicate_check"]["classification"], "confirmed_duplicate")
         self.assertEqual(response.json()["duplicate_check"]["matches"][0]["invoice_number"], "INV-DB-001")
+
+    def test_upload_groups_invoice_copies_extracts_the_clearest_copy_and_returns_analysis(self):
+        page_lines = []
+        for page_number, copy_type, confidence in (
+            (1, "Original for Recipient", 0.61),
+            (2, "Duplicate for Transporter", 0.98),
+            (3, "Triplicate for Supplier", 0.83),
+        ):
+            page_lines.extend([
+                {"text": "TAX INVOICE", "confidence": confidence, "page_number": page_number},
+                {"text": copy_type, "confidence": confidence, "page_number": page_number},
+                {"text": "Invoice Number: INV-DB-001", "confidence": confidence, "page_number": page_number},
+                {"text": "Invoice Date: 26-11-2026", "confidence": confidence, "page_number": page_number},
+                {"text": "Vendor GSTIN: 33ABCDE1234F1Z5", "confidence": confidence, "page_number": page_number},
+                {"text": "Grand Total: INR 1,180.00", "confidence": confidence, "page_number": page_number},
+            ])
+
+        with patch("main.extract_document_text", return_value=page_lines), patch(
+            "main.extract_invoice_fields", return_value=valid_invoice()
+        ) as extraction:
+            response = self.client.post(
+                "/api/invoice/upload",
+                files={"file": ("copies.png", make_image_bytes("PNG"), "image/png")},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        analysis = response.json()["document_analysis"]
+        self.assertEqual(analysis["page_count"], 3)
+        self.assertEqual(len(analysis["copy_groups"]), 3)
+        self.assertEqual(analysis["pages"][1]["copy_type"], "duplicate")
+        self.assertEqual(analysis["extraction_page_numbers"], [2])
+        self.assertEqual({line["page_number"] for line in extraction.call_args.args[0]}, {2})
+        self.assertEqual(response.json()["structured_invoice"]["invoice_number"], "INV-DB-001")
+
+    def test_upload_surfaces_multiple_invoice_identities_instead_of_extracting_one(self):
+        page_lines = [
+            {"text": "TAX INVOICE", "confidence": 0.96, "page_number": 1},
+            {"text": "Invoice Number: INV-101", "confidence": 0.96, "page_number": 1},
+            {"text": "Vendor GSTIN: 33ABCDE1234F1Z5", "confidence": 0.96, "page_number": 1},
+            {"text": "Invoice Date: 26-11-2026", "confidence": 0.96, "page_number": 1},
+            {"text": "Grand Total: INR 1,180.00", "confidence": 0.96, "page_number": 1},
+            {"text": "TAX INVOICE", "confidence": 0.96, "page_number": 2},
+            {"text": "Invoice Number: INV-102", "confidence": 0.96, "page_number": 2},
+            {"text": "Vendor GSTIN: 33ABCDE1234F1Z5", "confidence": 0.96, "page_number": 2},
+            {"text": "Invoice Date: 26-11-2026", "confidence": 0.96, "page_number": 2},
+            {"text": "Grand Total: INR 2,360.00", "confidence": 0.96, "page_number": 2},
+        ]
+        with patch("main.extract_document_text", return_value=page_lines), patch(
+            "main.extract_invoice_fields"
+        ) as extraction:
+            response = self.client.post(
+                "/api/invoice/upload",
+                files={"file": ("two-invoices.png", make_image_bytes("PNG"), "image/png")},
+            )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("INV-101", response.json()["detail"]["message"])
+        self.assertIn("INV-102", response.json()["detail"]["message"])
+        self.assertTrue(response.json()["detail"]["document_analysis"]["multiple_invoices_detected"])
+        extraction.assert_not_called()
+
+    def test_upload_rejects_supporting_document_without_an_invoice_page(self):
+        page_lines = [
+            {"text": "E-WAY BILL", "confidence": 0.96, "page_number": 1},
+            {"text": "E-way Bill Number: 181000123456", "confidence": 0.96, "page_number": 1},
+            {"text": "Vehicle Number: TN09AB1234", "confidence": 0.96, "page_number": 1},
+        ]
+        with patch("main.extract_document_text", return_value=page_lines), patch(
+            "main.extract_invoice_fields"
+        ) as extraction:
+            response = self.client.post(
+                "/api/invoice/upload",
+                files={"file": ("supporting-document.png", make_image_bytes("PNG"), "image/png")},
+            )
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("No invoice", response.json()["detail"]["message"])
+        self.assertEqual(
+            response.json()["detail"]["document_analysis"]["pages"][0]["document_type"],
+            "eway_bill",
+        )
+        extraction.assert_not_called()
+
+    def test_upload_accepts_invoice_copies_with_interleaved_eway_pages(self):
+        page_lines = []
+        for page_number, copy_type, confidence in (
+            (1, "Original for Recipient", 0.66),
+            (3, "Duplicate for Transporter", 0.98),
+            (5, "Triplicate for Supplier", 0.82),
+        ):
+            page_lines.extend([
+                {"text": "TAX INVOICE", "confidence": confidence, "page_number": page_number},
+                {"text": copy_type, "confidence": confidence, "page_number": page_number},
+                {"text": "Invoice Number: INV-DB-001", "confidence": confidence, "page_number": page_number},
+                {"text": "Invoice Date: 26-11-2026", "confidence": confidence, "page_number": page_number},
+                {"text": "Vendor GSTIN: 33ABCDE1234F1Z5", "confidence": confidence, "page_number": page_number},
+                {"text": "Buyer GSTIN: 27PQRSX1234A1Z9", "confidence": confidence, "page_number": page_number},
+                {"text": "Grand Total: INR 1,180.00", "confidence": confidence, "page_number": page_number},
+            ])
+        for page_number, eway_number in ((2, "181000123456"), (4, "181000123457"), (6, "181000123458")):
+            page_lines.extend([
+                {"text": "E-Way Bill", "confidence": 0.97, "page_number": page_number},
+                {"text": f"E-Way Bill Number: {eway_number}", "confidence": 0.97, "page_number": page_number},
+                {"text": "Invoice Number: INV-DB-001", "confidence": 0.97, "page_number": page_number},
+                {"text": "Supplier GSTIN: 33ABCDE1234F1Z5", "confidence": 0.97, "page_number": page_number},
+                {"text": "Recipient GSTIN: 27PQRSX1234A1Z9", "confidence": 0.97, "page_number": page_number},
+                {"text": "Valid Until: 28-11-2026", "confidence": 0.97, "page_number": page_number},
+                {"text": "Part B", "confidence": 0.97, "page_number": page_number},
+            ])
+        page_lines.sort(key=lambda line: line["page_number"])
+
+        with patch("main.extract_document_text", return_value=page_lines), patch(
+            "main.extract_invoice_fields", return_value=valid_invoice()
+        ) as extraction:
+            response = self.client.post(
+                "/api/invoice/upload",
+                files={"file": ("six-pages.pdf", make_pdf_bytes(6), "application/pdf")},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        analysis = response.json()["document_analysis"]
+        self.assertEqual(
+            [page["document_type"] for page in analysis["pages"]],
+            ["tax_invoice", "eway_bill", "tax_invoice", "eway_bill", "tax_invoice", "eway_bill"],
+        )
+        self.assertEqual(analysis["extraction_page_numbers"], [3])
+        self.assertEqual([item["eway_bill_number"] for item in analysis["supporting_documents"]], [
+            "181000123456", "181000123457", "181000123458",
+        ])
+        self.assertTrue(all(line.get("page_number") == 3 for line in extraction.call_args.args[0]))
+
+    def test_upload_keeps_ambiguous_invoice_candidate_for_manual_review(self):
+        page_lines = [
+            {"text": "E-Way Bill Number: 181000123456", "confidence": 0.72, "page_number": 1},
+            {"text": "Invoice Number: INV-DB-001", "confidence": 0.72, "page_number": 1},
+            {"text": "GSTIN: 33ABCDE1234F1Z5", "confidence": 0.72, "page_number": 1},
+        ]
+        with patch("main.extract_document_text", return_value=page_lines), patch(
+            "main.extract_invoice_fields", return_value=valid_invoice()
+        ) as extraction:
+            response = self.client.post(
+                "/api/invoice/upload",
+                files={"file": ("ambiguous.png", make_image_bytes("PNG"), "image/png")},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        page = response.json()["document_analysis"]["pages"][0]
+        self.assertEqual(page["document_type"], "unknown_or_unreadable")
+        self.assertEqual(page["candidate_type"], "tax_invoice")
+        self.assertTrue(response.json()["document_analysis"]["review_required"])
+        self.assertEqual({line["page_number"] for line in extraction.call_args.args[0]}, {1})
+
+    def test_document_review_acknowledgement_is_added_to_the_audit_timeline(self):
+        created = self.client.post("/api/invoices", json=valid_invoice()).json()
+        response = self.client.post(
+            f"/api/invoices/{created['id']}/document-review",
+            json={
+                "page_count": 3,
+                "pages_reviewed": [1, 2, 3],
+                "warning_count": 1,
+                "conflict_fields": ["total_amount"],
+                "primary_copy_group_id": "invoice-1-duplicate",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        timeline = self.client.get(f"/api/invoices/{created['id']}/audit").json()
+        review_events = [event for event in timeline if event["event_type"] == "document_reviewed"]
+        self.assertEqual(len(review_events), 1)
+        self.assertEqual(review_events[0]["details"]["pages_reviewed"], [1, 2, 3])
+
+    def test_valid_png_jpg_and_jpeg_uploads_keep_the_image_response_contract(self):
+        cases = [
+            ("invoice.png", "PNG", "image/png"),
+            ("invoice.jpg", "JPEG", "image/jpeg"),
+            ("invoice.jpeg", "JPEG", "image/jpeg"),
+        ]
+        for filename, image_format, mime_type in cases:
+            with self.subTest(filename=filename), patch(
+                "invoice_upload.extract_text", return_value=[{"text": "Invoice OCR", "confidence": 0.99}]
+            ), patch("main.extract_invoice_fields", return_value=valid_invoice()):
+                response = self.client.post(
+                    "/api/invoice/upload",
+                    files={"file": (filename, make_image_bytes(image_format), mime_type)},
+                )
+            self.assertEqual(response.status_code, 200, response.text)
+            result = response.json()
+            self.assertEqual(result["filename"], filename)
+            self.assertEqual(result["structured_invoice"]["invoice_number"], "INV-DB-001")
+            self.assertIn("validation", result)
+            self.assertIn("duplicate_check", result)
+            self.assertEqual(response.headers["content-type"].split(";")[0], "application/json")
+
+    def test_multi_page_pdf_processes_pages_in_order_and_extracts_once(self):
+        ocr_paths = []
+
+        def read_page(path):
+            page_name = Path(path).name
+            ocr_paths.append(page_name)
+            return [
+                {"text": "TAX INVOICE", "confidence": 0.98},
+                {"text": f"OCR {page_name}", "confidence": 0.98},
+            ]
+
+        with patch("invoice_upload.extract_text", side_effect=read_page), patch(
+            "main.extract_invoice_fields", return_value=valid_invoice()
+        ) as extraction:
+            response = self.client.post(
+                "/api/invoice/upload",
+                files={"file": ("multi-page.pdf", make_pdf_bytes(3), "application/pdf")},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(ocr_paths, ["page-1.png", "page-2.png", "page-3.png"])
+        self.assertEqual(extraction.call_count, 1)
+        text = [line["text"] for line in response.json()["extracted_text"]]
+        self.assertEqual(
+            text,
+            [
+                "--- Page 1 ---",
+                "TAX INVOICE",
+                "OCR page-1.png",
+                "--- Page 2 ---",
+                "TAX INVOICE",
+                "OCR page-2.png",
+                "--- Page 3 ---",
+                "TAX INVOICE",
+                "OCR page-3.png",
+            ],
+        )
+        self.assertTrue(all(not Path(path).exists() for path in ocr_paths))
+
+    def test_single_page_pdf_uses_the_existing_structured_response(self):
+        with patch("invoice_upload.extract_text", return_value=[{"text": "Page invoice text", "confidence": 0.97}]), patch(
+            "main.extract_invoice_fields", return_value=valid_invoice()
+        ) as extraction:
+            response = self.client.post(
+                "/api/invoice/upload",
+                files={"file": ("single.pdf", make_pdf_bytes(1), "application/pdf")},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["filename"], "single.pdf")
+        self.assertEqual(result["structured_invoice"]["invoice_number"], "INV-DB-001")
+        self.assertEqual(result["extracted_text"][1]["text"], "Page invoice text")
+        self.assertEqual(extraction.call_count, 1)
+
+    def test_corrupt_empty_password_protected_and_too_many_page_pdfs_are_rejected(self):
+        corrupt = self.client.post(
+            "/api/invoice/upload",
+            files={"file": ("corrupt.pdf", b"%PDF-not-a-document", "application/pdf")},
+        )
+        self.assertEqual(corrupt.status_code, 422)
+        self.assertIn("corrupted", corrupt.json()["detail"].lower())
+
+        empty = self.client.post(
+            "/api/invoice/upload",
+            files={"file": ("empty.pdf", make_pdf_bytes(0), "application/pdf")},
+        )
+        self.assertEqual(empty.status_code, 422)
+        self.assertIn("no pages", empty.json()["detail"].lower())
+
+        with patch("invoice_upload.pdfium.PdfDocument", side_effect=pdfium.PdfiumError("Incorrect password")):
+            protected = self.client.post(
+                "/api/invoice/upload",
+                files={"file": ("protected.pdf", b"%PDF-1.7 protected", "application/pdf")},
+            )
+        self.assertEqual(protected.status_code, 422)
+        self.assertIn("password-protected", protected.json()["detail"].lower())
+
+        too_many = self.client.post(
+            "/api/invoice/upload",
+            files={"file": ("too-many.pdf", make_pdf_bytes(21), "application/pdf")},
+        )
+        self.assertEqual(too_many.status_code, 422)
+        self.assertIn("limit is 20 pages", too_many.json()["detail"].lower())
+
+    def test_upload_size_type_mime_and_image_validation(self):
+        oversize = self.client.post(
+            "/api/invoice/upload",
+            files={"file": ("large.pdf", b"%PDF-" + (b"x" * (20 * 1024 * 1024)), "application/pdf")},
+        )
+        self.assertEqual(oversize.status_code, 413)
+        self.assertIn("20 mb", oversize.json()["detail"].lower())
+
+        unsupported = self.client.post(
+            "/api/invoice/upload",
+            files={"file": ("invoice.txt", b"invoice", "text/plain")},
+        )
+        self.assertEqual(unsupported.status_code, 422)
+        self.assertIn("unsupported file type", unsupported.json()["detail"].lower())
+
+        invalid_mime = self.client.post(
+            "/api/invoice/upload",
+            files={"file": ("invoice.png", make_image_bytes("PNG"), "application/pdf")},
+        )
+        self.assertEqual(invalid_mime.status_code, 422)
+        self.assertIn("mime type", invalid_mime.json()["detail"].lower())
+
+        invalid_image = self.client.post(
+            "/api/invoice/upload",
+            files={"file": ("broken.png", b"\x89PNG\r\n\x1a\nnot an image", "image/png")},
+        )
+        self.assertEqual(invalid_image.status_code, 422)
+        self.assertIn("damaged or unreadable", invalid_image.json()["detail"].lower())
+
+    def test_ocr_and_field_extraction_failures_return_safe_useful_errors(self):
+        valid_png = make_image_bytes("PNG")
+        with patch("invoice_upload.extract_text", side_effect=RuntimeError("/private/tmp/path and details")):
+            ocr_error = self.client.post(
+                "/api/invoice/upload",
+                files={"file": ("invoice.png", valid_png, "image/png")},
+            )
+        self.assertEqual(ocr_error.status_code, 422)
+        self.assertIn("ocr could not process", ocr_error.json()["detail"].lower())
+        self.assertNotIn("/private", ocr_error.json()["detail"])
+
+        with patch("invoice_upload.extract_text", return_value=[{"text": "invoice"}]), patch(
+            "main.extract_invoice_fields", side_effect=RuntimeError("internal extraction details")
+        ):
+            extraction_error = self.client.post(
+                "/api/invoice/upload",
+                files={"file": ("invoice.png", valid_png, "image/png")},
+            )
+        self.assertEqual(extraction_error.status_code, 503)
+        self.assertIn("extraction service", extraction_error.json()["detail"].lower())
+        self.assertNotIn("internal extraction details", extraction_error.json()["detail"])
+
+        with patch("invoice_upload.extract_text", return_value=[]):
+            unreadable = self.client.post(
+                "/api/invoice/upload",
+                files={"file": ("invoice.png", valid_png, "image/png")},
+            )
+        self.assertEqual(unreadable.status_code, 422)
+        self.assertIn("no readable text", unreadable.json()["detail"].lower())
 
     def test_invoice_update_rechecks_duplicate_identity(self):
         first = self.client.post("/api/invoices", json=valid_invoice()).json()
@@ -462,6 +909,7 @@ class InvoicePersistenceApiTests(unittest.TestCase):
         self.assertIn("idempotency_key", columns)
         self.assertIn("submission_message", columns)
         self.assertIn("invoice_number_normalized", columns)
+        self.assertIn("archived_at", columns)
         with legacy_engine.connect() as connection:
             migrated = connection.exec_driver_sql(
                 "SELECT invoice_number_normalized, vendor_name_normalized, "
@@ -469,7 +917,7 @@ class InvoicePersistenceApiTests(unittest.TestCase):
             ).one()
             self.assertEqual(migrated, ("INV-OLD-007", "northwind supplies", "33ABCDE1234F1Z5", "no_duplicate"))
             self.assertEqual(connection.exec_driver_sql("SELECT COUNT(*) FROM invoices").scalar_one(), 1)
-            self.assertEqual(connection.exec_driver_sql("SELECT COUNT(*) FROM schema_migrations").scalar_one(), 2)
+            self.assertEqual(connection.exec_driver_sql("SELECT COUNT(*) FROM schema_migrations").scalar_one(), 3)
         unique_indexes = [
             index for index in inspect(legacy_engine).get_indexes("invoices")
             if index.get("unique")

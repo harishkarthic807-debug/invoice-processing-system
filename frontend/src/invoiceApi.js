@@ -1,6 +1,37 @@
 import axios from "axios";
 
 export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
+export const MAX_UPLOAD_SIZE_BYTES = 20 * 1024 * 1024;
+
+export function getInvoiceFileType(filename) {
+  const extension = String(filename || "").split(".").pop()?.toLowerCase();
+  if (extension === "pdf") return "PDF";
+  if (extension === "png") return "PNG";
+  if (extension === "jpg" || extension === "jpeg") return extension.toUpperCase();
+  return "FILE";
+}
+
+export function getInvoiceFileError(file) {
+  if (!file || file.size === 0) return "This file is empty. Choose a PDF, PNG, JPG, or JPEG invoice with content.";
+  const fileType = getInvoiceFileType(file?.name);
+  if (!["PDF", "PNG", "JPG", "JPEG"].includes(fileType)) {
+    return "This file type is not supported. Choose a PDF, PNG, JPG, or JPEG invoice.";
+  }
+  if (file.size > MAX_UPLOAD_SIZE_BYTES) {
+    return "This file is larger than the 20 MB upload limit.";
+  }
+
+  const acceptedMimeTypes = {
+    PDF: ["application/pdf", "application/octet-stream"],
+    PNG: ["image/png", "application/octet-stream"],
+    JPG: ["image/jpeg", "image/jpg", "image/pjpeg", "application/octet-stream"],
+    JPEG: ["image/jpeg", "image/jpg", "image/pjpeg", "application/octet-stream"],
+  };
+  if (file.type && !acceptedMimeTypes[fileType].includes(file.type.toLowerCase())) {
+    return "The selected file type does not match its extension. Choose a valid PDF, PNG, JPG, or JPEG file.";
+  }
+  return "";
+}
 
 export function mapInvoiceFields(invoice) {
   return {
@@ -19,6 +50,7 @@ export function mapInvoiceFields(invoice) {
 
 export function normalizeApiRecord(invoice, options = {}) {
   const values = mapInvoiceFields(invoice);
+  const sourceFilename = invoice.source_filename || "";
   const validationIssues = invoice.validation_issues || [];
   const isValid = invoice.validation_status === "valid";
   const isSubmitted = invoice.submission_status === "submitted";
@@ -26,8 +58,9 @@ export function normalizeApiRecord(invoice, options = {}) {
   return {
     id: invoice.id,
     localKey: options.localKey || `db-${invoice.id}`,
-    sourceFilename: invoice.source_filename || "",
-    fileName: invoice.source_filename || `Invoice ${invoice.invoice_number || invoice.id}`,
+    sourceFilename,
+    fileName: sourceFilename || `Invoice ${invoice.invoice_number || invoice.id}`,
+    fileType: getInvoiceFileType(sourceFilename),
     uploadedAt: invoice.created_at,
     updatedAt: invoice.updated_at,
     previewUrl: options.previewUrl || null,
@@ -39,6 +72,7 @@ export function normalizeApiRecord(invoice, options = {}) {
     savedInvoice: isValid ? { ...values } : null,
     validationStatus: invoice.validation_status,
     validationIssues,
+    archivedAt: invoice.archived_at || null,
     submissionStatus: invoice.submission_status,
     submissionId: invoice.submission_id,
     submissionInProgress: Boolean(invoice.submission_in_progress),
@@ -55,6 +89,7 @@ export function normalizeApiRecord(invoice, options = {}) {
     duplicateReviewedCandidateIds: invoice.duplicate_reviewed_candidate_ids || [],
     duplicateReviewReason: invoice.duplicate_review_reason || "",
     submissionError: "",
+    documentReviewAccepted: Boolean(options.documentReviewAccepted),
     saveError: "",
     saveMessage: "",
     isDirty: false,
@@ -94,6 +129,12 @@ export function toFinancePayload(values) {
 }
 
 export function getApiErrorMessage(error) {
+  if (error.code === "ECONNABORTED" || error.code === "ETIMEDOUT") {
+    return "Processing took too long. Try a smaller document or check that the OCR and extraction services are running.";
+  }
+  if (error.code === "ERR_NETWORK") {
+    return `Could not reach the invoice processing server at ${API_BASE_URL}. Check that the backend is running and try again.`;
+  }
   const detail = error.response?.data?.detail;
   if (typeof detail === "string") return detail;
   if (Array.isArray(detail)) return detail.map((issue) => issue.msg).filter(Boolean).join(" ");

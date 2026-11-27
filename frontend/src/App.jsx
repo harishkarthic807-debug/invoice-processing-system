@@ -3,6 +3,8 @@ import "./App.css";
 import {
   API_BASE_URL,
   getApiErrorMessage,
+  getInvoiceFileError,
+  getInvoiceFileType,
   invoiceApi as axios,
   mapInvoiceFields,
   normalizeApiRecord,
@@ -23,18 +25,44 @@ const invoiceFields = [
   { name: "totalAmount", label: "Total amount", type: "number", required: true },
 ];
 
+const sourceFieldByInput = {
+  invoiceNumber: "invoice_number",
+  invoiceDate: "invoice_date",
+  vendorName: "vendor_name",
+  vendorGstin: "vendor_gstin",
+  customerName: "customer_name",
+  subtotal: "subtotal",
+  cgst: "cgst",
+  sgst: "sgst",
+  igst: "igst",
+  totalAmount: "total_amount",
+};
+
+function getFieldReviewState(fieldName, value, analysis) {
+  const sourceField = sourceFieldByInput[fieldName];
+  const conflicts = (analysis?.conflicts || []).filter((conflict) => conflict.field === sourceField);
+  if (conflicts.length) return { label: "Conflicting", kind: "conflict", source: `${conflicts.length} conflicting value${conflicts.length === 1 ? "" : "s"} across pages` };
+  if (String(value ?? "").trim() === "") return { label: "Missing", kind: "missing", source: "No value extracted" };
+  const source = analysis?.field_sources?.[sourceField];
+  if (source?.low_confidence) return { label: "Uncertain", kind: "uncertain", source: `Source · page ${source.page_number} · low OCR confidence` };
+  if (source) return { label: "Verified", kind: "verified", source: `Source · page ${source.page_number}` };
+  return { label: "Uncertain", kind: "uncertain", source: "No OCR source page recorded" };
+}
+
 const navigation = [
-  { id: "dashboard", label: "Dashboard", icon: "dashboard" },
-  { id: "upload", label: "Upload invoice", icon: "upload" },
-  { id: "review", label: "Invoice review", icon: "review" },
-  { id: "history", label: "Invoice history", icon: "history" },
+  { id: "workspace", label: "Workspace", icon: "dashboard" },
+  { id: "review", label: "Review Studio", icon: "review" },
+  { id: "history", label: "Invoice History", icon: "history" },
+  { id: "duplicates", label: "Duplicate Intelligence", icon: "duplicates" },
+  { id: "audit", label: "Audit Trail", icon: "audit" },
 ];
 
 const pageTitles = {
-  dashboard: "Dashboard",
-  upload: "Upload invoice",
-  review: "Invoice review",
-  history: "Invoice history",
+  workspace: "Workspace",
+  review: "Review Studio",
+  history: "Invoice History",
+  duplicates: "Duplicate Intelligence",
+  audit: "Audit Trail",
 };
 
 const numericFields = ["subtotal", "cgst", "sgst", "totalAmount"];
@@ -153,6 +181,15 @@ function formatFileSize(size) {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function safeCreateObjectUrl(file) {
+  if (!file || typeof URL.createObjectURL !== "function") return "";
+  try {
+    return URL.createObjectURL(file);
+  } catch {
+    return "";
+  }
+}
+
 function fieldErrorFor(fieldName, errors) {
   const matchers = {
     invoiceNumber: ["Invoice number"],
@@ -184,6 +221,9 @@ function Icon({ name, size = 18 }) {
     close: <><path d="m6 6 12 12M18 6 6 18" /></>,
     spark: <><path d="m12 3 1.6 5.4L19 10l-5.4 1.6L12 17l-1.6-5.4L5 10l5.4-1.6L12 3Z" /><path d="m19 15 .8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15Z" /></>,
     empty: <><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 8h8M8 12h8M8 16h4" /></>,
+    intelligence: <><path d="M12 3.5v4m0 9v4M3.5 12h4m9 0h4M5.9 5.9l2.8 2.8m6.6 6.6 2.8 2.8m0-12.2-2.8 2.8m-6.6 6.6-2.8 2.8" /><circle cx="12" cy="12" r="4.1" /></>,
+    duplicates: <><rect x="7" y="4" width="12" height="15" rx="2" /><path d="M5 8H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-1M10 9h6M10 13h6" /></>,
+    audit: <><path d="M5 5.5h14M5 12h14M5 18.5h14" /><circle cx="3.5" cy="5.5" r=".6" fill="currentColor" /><circle cx="3.5" cy="12" r=".6" fill="currentColor" /><circle cx="3.5" cy="18.5" r=".6" fill="currentColor" /></>,
   };
 
   return (
@@ -214,14 +254,13 @@ function DuplicateStatusBadge({ record }) {
   return <span className="duplicate-badge duplicate-badge-clear">No match</span>;
 }
 
-function InvoiceTable({ records, onOpen, onEmpty, compact = false }) {
+function InvoiceTable({ records, onOpen, onArchive, archivingInvoiceId, actionLabel = "Open", compact = false }) {
   if (records.length === 0) {
     return (
       <div className="empty-state compact-empty">
         <span className="empty-icon"><Icon name="empty" size={21} /></span>
         <h3>No saved invoices yet</h3>
         <p>Saved invoices from your database will appear here.</p>
-        {onEmpty && <button className="text-button" onClick={onEmpty}>Upload an invoice <Icon name="arrow" size={15} /></button>}
       </div>
     );
   }
@@ -257,9 +296,18 @@ function InvoiceTable({ records, onOpen, onEmpty, compact = false }) {
                 <td><DuplicateStatusBadge record={record} /></td>
                 <td><span className={`status-badge ${getSubmissionStatusClass(record.submissionInProgress ? "submitting" : record.submissionStatus)}`}><span />{record.submissionInProgress ? "Submitting" : record.submissionStatus === "submitted" ? "Submitted" : "Not submitted"}</span></td>
                 <td className="table-action-cell">
-                  <button className="table-action" onClick={() => onOpen(record)} aria-label={`View ${record.editedInvoice.invoiceNumber || record.fileName}`}>
-                    <Icon name="arrow" size={16} />
-                  </button>
+                  <div className="table-row-actions">
+                    <button className={`table-action ${actionLabel === "Review" ? "table-review-action" : ""}`} onClick={() => onOpen(record)} aria-label={`${actionLabel} ${record.editedInvoice.invoiceNumber || record.fileName}`}>
+                      {actionLabel === "Review" && <span>{actionLabel}</span>}<Icon name="arrow" size={16} />
+                    </button>
+                    {onArchive && <button
+                      type="button"
+                      className="table-archive-action"
+                      onClick={() => onArchive(record)}
+                      disabled={archivingInvoiceId === record.id}
+                      aria-label={`Archive ${record.editedInvoice.invoiceNumber || record.fileName}`}
+                    >{archivingInvoiceId === record.id ? "Archiving…" : "Archive"}</button>}
+                  </div>
                 </td>
               </tr>
             );
@@ -271,7 +319,7 @@ function InvoiceTable({ records, onOpen, onEmpty, compact = false }) {
 }
 
 function App() {
-  const [page, setPage] = useState("dashboard");
+  const [page, setPage] = useState("workspace");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [records, setRecords] = useState([]);
   const [recentRecords, setRecentRecords] = useState([]);
@@ -283,6 +331,8 @@ function App() {
   const [historyReloadKey, setHistoryReloadKey] = useState(0);
   const [auditReloadKey, setAuditReloadKey] = useState(0);
   const [activeRecordId, setActiveRecordId] = useState(null);
+  const [archivingInvoiceId, setArchivingInvoiceId] = useState(null);
+  const [archiveFeedback, setArchiveFeedback] = useState(null);
   const [file, setFile] = useState(null);
   const [filePreview, setFilePreview] = useState("");
   const [isDragging, setIsDragging] = useState(false);
@@ -294,12 +344,15 @@ function App() {
   const [submittingRecordId, setSubmittingRecordId] = useState(null);
   const [reviewingDuplicate, setReviewingDuplicate] = useState(false);
   const [duplicateReviewError, setDuplicateReviewError] = useState("");
+  const [documentReviewing, setDocumentReviewing] = useState(false);
+  const [documentReviewError, setDocumentReviewError] = useState("");
   const fileInputRef = useRef(null);
   const selectedPreviewRef = useRef(null);
   const recordPreviewUrls = useRef(new Set());
   const uploadInProgress = useRef(false);
   const saveInProgress = useRef(false);
   const submissionInProgress = useRef(false);
+  const archiveInProgress = useRef(false);
 
   const activeRecord = records.find((record) => record.localKey === activeRecordId) || null;
   const activeErrors = activeRecord ? validateInvoice(activeRecord.editedInvoice) : [];
@@ -311,6 +364,46 @@ function App() {
   };
 
   const refreshHistory = () => setHistoryReloadKey((current) => current + 1);
+
+  const handleArchiveInvoice = async (record) => {
+    if (!record?.id || archiveInProgress.current) return false;
+    const invoiceLabel = record.editedInvoice?.invoiceNumber || `Invoice #${record.id}`;
+    const confirmed = window.confirm(
+      `Archive ${invoiceLabel}? It will leave active history and duplicate checks. Its audit history will be kept.`,
+    );
+    if (!confirmed) return false;
+
+    archiveInProgress.current = true;
+    setArchivingInvoiceId(record.id);
+    setArchiveFeedback(null);
+    try {
+      await axios.delete(`${API_BASE_URL}/api/invoices/${record.id}`);
+      setRecords((current) => current.filter((item) => item.id !== record.id));
+      setRecentRecords((current) => current.filter((item) => item.id !== record.id));
+      if (activeRecord?.id === record.id) {
+        setActiveRecordId(null);
+        setPage("history");
+      }
+      setArchiveFeedback({
+        type: "success",
+        message: `${invoiceLabel} was archived. Its audit history is still available.`,
+      });
+      setDatabaseAvailable(true);
+      refreshDashboard();
+      refreshHistory();
+      setAuditReloadKey((current) => current + 1);
+      return true;
+    } catch (error) {
+      setArchiveFeedback({
+        type: "error",
+        message: `Could not archive ${invoiceLabel}: ${getApiErrorMessage(error)}`,
+      });
+      return false;
+    } finally {
+      archiveInProgress.current = false;
+      setArchivingInvoiceId(null);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -352,19 +445,19 @@ function App() {
 
   const selectFile = (selectedFile) => {
     if (!selectedFile || uploadInProgress.current) return;
-    const supported = /\.(png|jpe?g)$/i.test(selectedFile.name);
-    if (!supported) {
+    const fileError = getInvoiceFileError(selectedFile);
+    if (fileError) {
       if (selectedPreviewRef.current) URL.revokeObjectURL(selectedPreviewRef.current);
       selectedPreviewRef.current = null;
       setFilePreview("");
       setFile(null);
-      setUploadError("This file type is not supported. Choose a PNG or JPG image.");
+      setUploadError(fileError);
       return;
     }
 
     if (selectedPreviewRef.current) URL.revokeObjectURL(selectedPreviewRef.current);
-    const preview = URL.createObjectURL(selectedFile);
-    selectedPreviewRef.current = preview;
+    const preview = safeCreateObjectUrl(selectedFile);
+    selectedPreviewRef.current = preview || null;
     setFilePreview(preview);
     setFile(selectedFile);
     setUploadError("");
@@ -384,7 +477,7 @@ function App() {
   const handleUpload = async () => {
     if (uploadInProgress.current || uploading) return;
     if (!file) {
-      setUploadError("Choose an invoice image before processing.");
+      setUploadError("Choose an invoice document before processing.");
       return;
     }
 
@@ -395,17 +488,18 @@ function App() {
     formData.append("file", file);
 
     try {
-      const response = await axios.post(`${API_BASE_URL}/api/invoice/upload`, formData);
+      const response = await axios.post(`${API_BASE_URL}/api/invoice/upload`, formData, { timeout: 300000 });
       const structured = response.data?.structured_invoice;
       if (!structured) throw new Error("The server did not return structured invoice data.");
 
-      const recordPreview = URL.createObjectURL(file);
-      recordPreviewUrls.current.add(recordPreview);
+      const recordPreview = safeCreateObjectUrl(file) || null;
+      if (recordPreview) recordPreviewUrls.current.add(recordPreview);
       const record = {
         id: null,
         localKey: `draft-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`}`,
         sourceFilename: response.data.filename || file.name,
         fileName: response.data.filename || file.name,
+        fileType: getInvoiceFileType(response.data.filename || file.name),
         uploadedAt: new Date().toISOString(),
         previewUrl: recordPreview,
         invoiceResponse: response.data,
@@ -422,6 +516,7 @@ function App() {
         submissionStatus: "not_submitted",
         submissionId: null,
         submissionResult: null,
+        documentReviewAccepted: false,
         submissionError: "",
         saveError: "",
         saveMessage: "",
@@ -451,6 +546,7 @@ function App() {
       editedInvoice: { ...activeRecord.editedInvoice, [name]: value },
       savedInvoice: null,
       isDirty: true,
+      documentReviewAccepted: false,
       saveError: "",
       saveMessage: "",
       submissionError: "",
@@ -477,6 +573,7 @@ function App() {
         localKey,
         previewUrl: activeRecord.previewUrl,
         invoiceResponse: activeRecord.invoiceResponse,
+        documentReviewAccepted: activeRecord.documentReviewAccepted,
       });
       const errors = validateInvoice(persisted.editedInvoice);
       const readyToSubmit = errors.length === 0 && persisted.validationStatus === "valid";
@@ -602,6 +699,28 @@ function App() {
     }
   };
 
+  const handleDocumentReviewAcknowledged = () => {
+    if (!activeRecord?.id || documentReviewing) return;
+    const analysis = activeRecord.invoiceResponse?.document_analysis;
+    if (!analysis) return;
+    setDocumentReviewing(true);
+    setDocumentReviewError("");
+    axios.post(`${API_BASE_URL}/api/invoices/${activeRecord.id}/document-review`, {
+      page_count: analysis.page_count,
+      pages_reviewed: (analysis.pages || []).map((page) => page.page_number),
+      warning_count: (analysis.warnings || []).length,
+      conflict_fields: (analysis.conflicts || []).map((conflict) => conflict.field),
+      primary_copy_group_id: analysis.primary_copy_group_id || null,
+    }).then(() => {
+      updateRecord(activeRecord.localKey, { documentReviewAccepted: true });
+      setAuditReloadKey((current) => current + 1);
+    }).catch((error) => {
+      setDocumentReviewError(getApiErrorMessage(error));
+    }).finally(() => {
+      setDocumentReviewing(false);
+    });
+  };
+
   const openRecord = (record) => {
     setDuplicateReviewError("");
     const existing = records.find((item) => item.id === record.id);
@@ -622,17 +741,18 @@ function App() {
     navigate("review");
   };
 
-  const pageTitle = pageTitles[page] || pageTitles.dashboard;
+  const pageTitle = pageTitles[page] || pageTitles.workspace;
 
   return (
     <div className="app-shell">
       {mobileNavOpen && <button className="sidebar-scrim" onClick={() => setMobileNavOpen(false)} aria-label="Close navigation" />}
       <aside className={`sidebar ${mobileNavOpen ? "sidebar-open" : ""}`}>
         <div className="brand-lockup">
-          <span className="brand-mark" aria-hidden="true"><Icon name="review" size={21} /></span>
-          <span className="brand-name">Invoice<span>Flow</span></span>
+          <span className="brand-mark" aria-hidden="true"><span>IF</span><i /></span>
+          <span className="brand-copy"><strong className="brand-name">InvoiceFlow</strong><small>INTELLIGENCE</small></span>
           <button className="sidebar-close" onClick={() => setMobileNavOpen(false)} aria-label="Close menu"><Icon name="close" /></button>
         </div>
+        <p className="brand-tagline">From document to decision.</p>
 
         <div className="nav-section-label">Workspace</div>
         <nav className="primary-nav" aria-label="Primary navigation">
@@ -649,30 +769,24 @@ function App() {
           ))}
         </nav>
 
-        <div className="sidebar-bottom">
-          <div className="engine-card">
-            <span className="engine-icon"><Icon name="spark" size={16} /></span>
-            <div><strong>Processing engine</strong><span>OCR + rule validation</span></div>
-            <span className="engine-status" title="Engine configured" />
-          </div>
-          <div className="workspace-user">
-            <span className="user-avatar">AP</span>
-            <span className="user-copy"><strong>Finance workspace</strong><small>Local session</small></span>
-            <span className="workspace-menu-dot" aria-hidden="true">···</span>
-          </div>
-        </div>
       </aside>
 
       <div className="main-shell">
         <header className="topbar">
           <button className="mobile-menu-button" onClick={() => setMobileNavOpen(true)} aria-label="Open navigation"><Icon name="menu" /></button>
           <div className="breadcrumbs"><span>Workspace</span><span className="breadcrumb-separator">/</span><strong>{pageTitle}</strong></div>
-          <div className="topbar-right"><span className={`session-indicator ${databaseAvailable === false ? "storage-offline" : ""}`}><span />{databaseAvailable === null ? "Connecting to storage" : databaseAvailable ? "SQLite storage" : "Storage unavailable"}</span><span className="topbar-avatar">AP</span></div>
+          <div className="topbar-right"><span className={`session-indicator ${databaseAvailable === false ? "storage-offline" : ""}`}><span />{databaseAvailable === null ? "Connecting to storage" : databaseAvailable ? "SQLite storage" : "Storage unavailable"}</span><button className="topbar-quick-action" onClick={() => navigate("workspace")}><Icon name="upload" size={15} />New document</button></div>
         </header>
 
         <main className="main-content">
-          {page === "dashboard" && (
-            <DashboardPage
+          {archiveFeedback && (
+            <div className={`archive-feedback archive-feedback-${archiveFeedback.type}`} role={archiveFeedback.type === "error" ? "alert" : "status"}>
+              <span>{archiveFeedback.message}</span>
+              <button type="button" onClick={() => setArchiveFeedback(null)} aria-label="Dismiss archive message">×</button>
+            </div>
+          )}
+      {page === "workspace" && (
+            <WorkspacePage
               records={recentRecords}
               stats={dashboardStats}
               loading={dashboardLoading}
@@ -680,16 +794,11 @@ function App() {
               onNavigate={navigate}
               onOpenRecord={openRecord}
               onRetry={refreshDashboard}
-            />
-          )}
-
-          {page === "upload" && (
-            <UploadPage
               file={file}
               previewUrl={filePreview}
               isDragging={isDragging}
               uploading={uploading}
-              error={uploadError}
+              uploadError={uploadError}
               fileInputRef={fileInputRef}
               onFileInput={handleFileInput}
               onBrowse={() => fileInputRef.current?.click()}
@@ -710,21 +819,32 @@ function App() {
               isSubmittingRecord={submittingRecordId === activeRecord?.localKey}
               duplicateReviewing={reviewingDuplicate}
               duplicateReviewError={duplicateReviewError}
-              auditReloadKey={auditReloadKey}
+              documentReviewAccepted={activeRecord?.documentReviewAccepted}
+              documentReviewing={documentReviewing}
+              documentReviewError={documentReviewError}
+              archiving={archivingInvoiceId === activeRecord?.id}
               onNavigate={navigate}
               onFieldChange={handleFieldChange}
               onSave={handleSaveChanges}
               onSubmit={handleSubmitToFinance}
               onReviewDuplicate={handleDuplicateReview}
+              onAcknowledgeDocumentReview={handleDocumentReviewAcknowledged}
+              onArchive={handleArchiveInvoice}
               onHistory={() => navigate("history")}
             />
           )}
 
           {page === "history" && (
-            <HistoryPage reloadKey={historyReloadKey} onOpenRecord={openRecord} onNavigate={navigate} />
+            <HistoryPage reloadKey={historyReloadKey} archivingInvoiceId={archivingInvoiceId} onOpenRecord={openRecord} onArchive={handleArchiveInvoice} onNavigate={navigate} />
           )}
+      {page === "duplicates" && (
+        <DuplicateIntelligencePage reloadKey={historyReloadKey} onOpenRecord={openRecord} />
+      )}
+      {page === "audit" && (
+        <AuditTrailPage reloadKey={auditReloadKey + historyReloadKey} />
+      )}
         </main>
-        <footer className="main-footer"><span>InvoiceFlow</span><span>Saved invoice records are stored in SQLite.</span></footer>
+        <footer className="main-footer"><span>InvoiceFlow Intelligence</span><span>From document to decision.</span><span>Local processing · mock finance submission</span></footer>
       </div>
     </div>
   );
@@ -743,24 +863,25 @@ function PageHeading({ eyebrow, title, description, action }) {
   );
 }
 
-function DashboardPage({ records, stats, loading, error, onNavigate, onOpenRecord, onRetry }) {
+function WorkspacePage({
+  records, stats, loading, error, onNavigate, onOpenRecord, onRetry,
+  file, previewUrl, isDragging, uploading, uploadError, fileInputRef,
+  onFileInput, onBrowse, onDragEnter, onDragOver, onDragLeave, onDrop, onUpload,
+}) {
   const statCards = [
-    { label: "Total invoices", value: stats?.total_invoices ?? "—", icon: "file", note: "Stored in database" },
-    { label: "Pending review", value: stats?.pending_review ?? "—", icon: "alert", note: "Needs validation" },
-    { label: "Validated", value: stats?.validated ?? "—", icon: "check", note: "Passed validation" },
-    { label: "Submitted", value: stats?.submitted ?? "—", icon: "arrow", note: "Sent to finance" },
+    { label: "Invoices processed", value: stats?.total_invoices ?? "—", icon: "file", note: "Saved records" },
+    { label: "Pending review", value: stats?.pending_review ?? "—", icon: "alert", note: "Validation needs attention" },
+    { label: "Duplicate alerts", value: stats?.duplicate_alerts ?? "—", icon: "duplicates", note: "Possible and confirmed matches" },
+    { label: "Sent to finance", value: stats?.submitted ?? "—", icon: "arrow", note: "Mock submission records" },
   ];
 
   return (
-    <div className="page-view dashboard-page">
+    <div className="page-view workspace-page">
       <PageHeading
-        eyebrow="Overview"
-        title="Invoice operations"
-        description="A current view of invoice processing and finance submission activity."
-        action={<button className="button button-primary" onClick={() => onNavigate("upload")}><Icon name="upload" size={17} />Upload invoice</button>}
+        eyebrow="INVOICEFLOW INTELLIGENCE"
+        title="Workspace"
+        description="Process an invoice, check recent activity, and continue reviews from one place."
       />
-
-      <div className="session-notice"><span className="notice-mark"><Icon name="spark" size={15} /></span><span>Dashboard metrics and recent invoices are loaded from the persistent invoice database.</span></div>
 
       <section className="stats-grid" aria-label="Invoice metrics">
         {statCards.map((stat, index) => (
@@ -773,17 +894,33 @@ function DashboardPage({ records, stats, loading, error, onNavigate, onOpenRecor
         ))}
       </section>
 
-      {error && <div className="inline-alert dashboard-alert" role="alert"><Icon name="alert" size={17} /><span>Invoice statistics could not be loaded: {error}</span><button className="text-button" onClick={onRetry}>Retry</button></div>}
+      {error && <div className="inline-alert dashboard-alert" role="alert"><Icon name="alert" size={17} /><span>Workspace data could not be loaded: {error}</span><button className="text-button" onClick={onRetry}>Retry</button></div>}
+
+      <InvoiceUploadPanel
+        file={file}
+        previewUrl={previewUrl}
+        isDragging={isDragging}
+        uploading={uploading}
+        error={uploadError}
+        fileInputRef={fileInputRef}
+        onFileInput={onFileInput}
+        onBrowse={onBrowse}
+        onDragEnter={onDragEnter}
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
+        onUpload={onUpload}
+      />
 
       <section className="panel recent-panel">
         <div className="panel-heading">
-          <div><h2>Recent invoices</h2><p>Latest saved invoice records</p></div>
+          <div><h2>Recent Invoices</h2><p>Latest saved invoices and their current status</p></div>
           <button className="quiet-button" onClick={() => onNavigate("history")}>View all invoices <Icon name="arrow" size={15} /></button>
         </div>
         {loading && records.length === 0 ? (
           <div className="loading-state"><span className="spinner spinner-dark" /><span>Loading invoice records…</span></div>
         ) : (
-          <InvoiceTable records={records} onOpen={onOpenRecord} onEmpty={() => onNavigate("upload")} compact />
+          <InvoiceTable records={records} onOpen={onOpenRecord} actionLabel="Review" compact />
         )}
       </section>
 
@@ -791,16 +928,14 @@ function DashboardPage({ records, stats, loading, error, onNavigate, onOpenRecor
   );
 }
 
-function UploadPage({
+function InvoiceUploadPanel({
   file, previewUrl, isDragging, uploading, error, fileInputRef,
   onFileInput, onBrowse, onDragEnter, onDragOver, onDragLeave, onDrop, onUpload,
 }) {
   return (
-    <div className="page-view upload-page">
-      <PageHeading eyebrow="Document intake" title="Upload an invoice" description="Add a document to extract and review its financial details." />
-
+    <>
       <section className="panel upload-workspace">
-        <div className="upload-intro"><span className="upload-intro-icon"><Icon name="upload" size={20} /></span><div><h2>Invoice document</h2><p>Upload an image to start the processing workflow.</p></div></div>
+        <div className="upload-intro"><span className="upload-intro-icon"><Icon name="upload" size={20} /></span><div><h2>Invoice document</h2><p>Upload a PDF or image to start the processing workflow.</p></div></div>
         <div
           className={`drop-zone ${isDragging ? "drop-zone-active" : ""} ${file ? "drop-zone-selected" : ""}`}
           onDragEnter={onDragEnter}
@@ -808,22 +943,26 @@ function UploadPage({
           onDragLeave={onDragLeave}
           onDrop={onDrop}
         >
-          {file && previewUrl ? (
+          {file && getInvoiceFileType(file.name) === "PDF" ? (
+            <div className="pdf-selected-preview" aria-label="PDF file information">
+              {previewUrl ? <iframe src={`${previewUrl}#toolbar=0`} title={`Preview of ${file.name}`} /> : <span className="pdf-preview-icon"><Icon name="file" size={29} /></span>}
+            </div>
+          ) : file && previewUrl ? (
             <div className="selected-file-preview"><img src={previewUrl} alt={`Preview of ${file.name}`} /><div className="preview-scrim" /></div>
           ) : <span className="drop-icon"><Icon name="upload" size={23} /></span>}
           <div className="drop-content">
             <h3>{file ? "Document ready to process" : "Drag and drop your invoice here"}</h3>
-            <p>{file ? "Confirm the selected image, then continue to extraction." : "or browse from your computer"}</p>
+            <p>{file ? `Confirm the selected ${getInvoiceFileType(file.name)} document, then continue to extraction.` : "or browse from your computer"}</p>
             <button type="button" className="button button-secondary browse-button" onClick={onBrowse} disabled={uploading}>Browse files</button>
-            <input ref={fileInputRef} className="visually-hidden" type="file" accept=".png,.jpg,.jpeg,image/png,image/jpeg" onChange={onFileInput} aria-label="Choose invoice image" />
-            <span className="supported-formats">Supported formats: PNG, JPG, JPEG</span>
+            <input ref={fileInputRef} className="visually-hidden" type="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" onChange={onFileInput} aria-label="Choose invoice document" />
+            <span className="supported-formats">Supported formats: PDF, PNG, JPG, JPEG · Maximum size: 20 MB</span>
           </div>
         </div>
 
         {file && (
           <div className="selected-file-row">
             <span className="file-type-icon"><Icon name="file" size={18} /></span>
-            <div className="selected-file-copy"><strong>{file.name}</strong><span>{formatFileSize(file.size)} · Ready for processing</span></div>
+            <div className="selected-file-copy"><strong>{file.name}</strong><span>{getInvoiceFileType(file.name)} · {formatFileSize(file.size)} · {getInvoiceFileType(file.name) === "PDF" ? "Page count after processing" : "Ready for processing"}</span></div>
             <span className="file-ready-mark"><Icon name="check" size={16} /></span>
           </div>
         )}
@@ -839,14 +978,57 @@ function UploadPage({
       </section>
 
       {uploading && <div className="processing-banner" role="status"><span className="processing-pulse" /><div><strong>Processing your invoice</strong><span>OCR and field extraction may take a moment.</span></div></div>}
-    </div>
+    </>
+  );
+}
+
+function DocumentPreview({ record, analysis }) {
+  const pageNumbers = analysis?.pages?.map((page) => page.page_number) || [1];
+  const defaultPage = analysis?.extraction_page_numbers?.[0] || pageNumbers[0] || 1;
+  const [selectedPage, setSelectedPage] = useState(defaultPage);
+
+  const activePage = analysis?.pages?.find((page) => page.page_number === selectedPage);
+  const isPdf = (record.fileType || getInvoiceFileType(record.fileName)) === "PDF";
+  const pageIndex = Math.max(0, pageNumbers.indexOf(selectedPage));
+
+  return (
+    <>
+      <div className="document-viewer" aria-label="Document preview">
+        {record.previewUrl && isPdf ? (
+          <iframe
+            key={`${record.localKey}-${selectedPage}`}
+            className="document-pdf-frame"
+            src={`${record.previewUrl}#page=${selectedPage}&view=FitH&toolbar=0`}
+            title={`${record.fileName}, page ${selectedPage}`}
+          />
+        ) : record.previewUrl ? (
+          <img src={record.previewUrl} alt={`Uploaded invoice ${record.fileName}`} />
+        ) : (
+          <div className="document-unavailable"><span className="empty-icon"><Icon name="file" size={22} /></span><strong>{isPdf ? "PDF processed for review" : "Image preview unavailable"}</strong><p>{isPdf ? "The original PDF is not retained in invoice history. Page analysis and extracted values remain available in this session." : "Saved history records contain invoice fields and statuses, without the source image."}</p></div>
+        )}
+      </div>
+      <div className="document-preview-toolbar">
+        <div className="preview-page-state">
+          <strong>Page {selectedPage} of {analysis?.page_count || 1}</strong>
+          <span>{activePage ? `${documentTypeLabels[activePage.document_type] || "Unknown page"} · ${activePage.copy_type === "unspecified" ? "copy type not labeled" : `${activePage.copy_type} copy`}` : "Invoice page"}</span>
+        </div>
+        <div className="preview-page-controls">
+          <button type="button" className="icon-button" onClick={() => setSelectedPage(pageNumbers[Math.max(0, pageIndex - 1)])} disabled={pageIndex === 0} aria-label="Previous document page">‹</button>
+          <label className="visually-hidden" htmlFor="document-preview-page">Select document page</label>
+          <select id="document-preview-page" aria-label="Select document page" value={selectedPage} onChange={(event) => setSelectedPage(Number(event.target.value))}>
+            {pageNumbers.map((pageNumber) => <option key={pageNumber} value={pageNumber}>Page {pageNumber}</option>)}
+          </select>
+          <button type="button" className="icon-button" onClick={() => setSelectedPage(pageNumbers[Math.min(pageNumbers.length - 1, pageIndex + 1)])} disabled={pageIndex >= pageNumbers.length - 1} aria-label="Next document page">›</button>
+        </div>
+      </div>
+    </>
   );
 }
 
 function ReviewPage({
   record, errors, submitting, saving, isSubmittingRecord, duplicateReviewing,
-  duplicateReviewError, auditReloadKey, onNavigate, onFieldChange, onSave,
-  onSubmit, onReviewDuplicate, onHistory,
+  duplicateReviewError, documentReviewAccepted, documentReviewing, documentReviewError, archiving, onNavigate, onFieldChange, onSave,
+  onSubmit, onReviewDuplicate, onAcknowledgeDocumentReview, onArchive, onHistory,
 }) {
   if (!record) {
     return (
@@ -855,14 +1037,15 @@ function ReviewPage({
         <section className="panel empty-state page-empty-state">
           <span className="empty-icon"><Icon name="empty" size={23} /></span>
           <h2>No invoice selected</h2>
-          <p>Upload an invoice image to begin reviewing its extracted details.</p>
-          <button className="button button-primary" onClick={() => onNavigate("upload")}><Icon name="upload" size={16} />Upload invoice</button>
+          <p>Upload an invoice document to begin reviewing its extracted details.</p>
+          <button className="button button-primary" onClick={() => onNavigate("workspace")}><Icon name="upload" size={16} />Upload invoice</button>
           <button className="text-button" onClick={onHistory}>View session history <Icon name="arrow" size={15} /></button>
         </section>
       </div>
     );
   }
 
+  const fileType = record.fileType || getInvoiceFileType(record.fileName);
   const status = getRecordStatus(record);
   const saved = Boolean(record.savedInvoice && !record.isDirty && record.id);
   const validationIssues = errors.length > 0
@@ -870,8 +1053,16 @@ function ReviewPage({
     : !record.isDirty ? record.validationIssues : [];
   const hasValidationIssues = validationIssues.length > 0 || (!record.isDirty && record.validationStatus === "needs_review");
   const extractionIssues = record.invoiceResponse?.validation?.issues || [];
+  const analysis = record.invoiceResponse?.document_analysis;
   const duplicateBlocked = record.duplicateStatus === "confirmed_duplicate"
     || (record.duplicateStatus === "possible_duplicate" && record.duplicateReviewDecision !== "not_duplicate");
+  const documentReviewBlocked = record.invoiceResponse?.document_analysis?.review_required && !documentReviewAccepted;
+  const fieldGroups = [
+    { title: "Invoice identity", names: ["invoiceNumber", "invoiceDate"] },
+    { title: "Parties", names: ["vendorName", "vendorGstin", "customerName"] },
+    { title: "Tax breakdown", names: ["subtotal", "cgst", "sgst", "igst"] },
+    { title: "Amount due", names: ["totalAmount"] },
+  ];
 
   return (
     <div className="page-view review-page">
@@ -879,7 +1070,10 @@ function ReviewPage({
         eyebrow="Document workspace"
         title="Invoice review"
         description="Verify the extracted values, resolve any issues, then submit the corrected invoice."
-        action={<button className="button button-secondary" onClick={() => onNavigate("upload")}><Icon name="upload" size={16} />New invoice</button>}
+        action={<div className="review-heading-actions">
+          {record.id && <button className="button button-archive" type="button" onClick={() => onArchive(record)} disabled={archiving || saving || submitting || record.submissionInProgress}>{archiving ? "Archiving…" : "Archive invoice"}</button>}
+          <button className="button button-secondary" onClick={() => onNavigate("workspace")}><Icon name="upload" size={16} />New invoice</button>
+        </div>}
       />
 
       <div className="review-toolbar">
@@ -896,15 +1090,18 @@ function ReviewPage({
 
       <div className="review-grid">
         <section className="panel document-panel">
-          <div className="panel-heading document-panel-heading"><div><h2>Source document</h2><p>Uploaded {formatTimestamp(record.uploadedAt)}</p></div><span className="document-type">IMAGE</span></div>
-          {record.previewUrl ? (
-            <div className="document-image-frame">
-              <img src={record.previewUrl} alt={`Uploaded invoice ${record.fileName}`} />
-            </div>
-          ) : (
-            <div className="document-unavailable"><span className="empty-icon"><Icon name="file" size={22} /></span><strong>Image preview unavailable</strong><p>Saved history records contain invoice fields and statuses, without an image preview.</p></div>
-          )}
-          <div className="document-file-meta"><span className="file-type-icon"><Icon name="file" size={16} /></span><div><strong>{record.fileName}</strong><span>{record.previewUrl ? "Uploaded image" : "Filename saved; no history preview"}</span></div></div>
+          <div className="panel-heading document-panel-heading"><div><h2>Source document</h2><p>{analysis?.page_count || 1} page{analysis?.page_count === 1 ? "" : "s"} · uploaded {formatTimestamp(record.uploadedAt)}</p></div><span className="document-type">{fileType}</span></div>
+          <DocumentPreview key={record.localKey} record={record} analysis={analysis} />
+          <DocumentAnalysisPanel
+            analysis={analysis}
+            acknowledged={documentReviewAccepted}
+            reviewing={documentReviewing}
+            error={documentReviewError}
+            canAcknowledge={Boolean(record.id)}
+            showAcknowledgement
+            onAcknowledge={onAcknowledgeDocumentReview}
+          />
+          <div className="document-file-meta"><span className="file-type-icon"><Icon name="file" size={16} /></span><div><strong>{record.fileName}</strong><span>{record.previewUrl ? `Preview available in this session` : "Original upload is not retained in invoice history"}</span></div></div>
           {Array.isArray(record.invoiceResponse?.extracted_text) && record.invoiceResponse.extracted_text.length > 0 && (
             <details className="ocr-details">
               <summary>View extracted OCR text <span>{record.invoiceResponse.extracted_text.length} lines</span></summary>
@@ -916,31 +1113,40 @@ function ReviewPage({
         <section className="panel form-panel">
           <div className="form-panel-heading"><div><h2>Invoice details</h2><p>Check every field against the source document.</p></div><div className={`validation-summary ${hasValidationIssues ? "validation-summary-warning" : "validation-summary-success"}`}><span className="validation-summary-icon"><Icon name={hasValidationIssues ? "alert" : "check"} size={15} /></span><span><strong>{hasValidationIssues ? "Needs review" : saved ? "Validated" : "No issues found"}</strong><small>{hasValidationIssues ? `${validationIssues.length || 1} ${validationIssues.length === 1 ? "issue" : "issues"}` : saved ? "Ready for finance" : "Save to confirm"}</small></span></div></div>
 
-          <div className="form-fields">
-            {invoiceFields.map((field) => {
-              const fieldError = fieldErrorFor(field.name, errors);
-              return (
-                <div className={`field-group ${fieldError ? "field-group-error" : ""}`} key={field.name}>
-                  <label htmlFor={field.name}>{field.label}{field.required && <span className="required-star"> *</span>}</label>
-                  <input
-                    id={field.name}
-                    name={field.name}
-                    type={field.type}
-                    step={field.type === "number" ? "0.01" : undefined}
-                    min={field.type === "number" ? "0" : undefined}
-                    value={record.editedInvoice[field.name]}
-                    onChange={onFieldChange}
-                    placeholder={field.type === "number" ? "0.00" : field.type === "date" ? undefined : "Enter value"}
-                    aria-invalid={Boolean(fieldError)}
-                    aria-describedby={fieldError ? `${field.name}-error` : undefined}
-                    autoComplete="off"
-                    disabled={submitting || Boolean(record.submissionResult)}
-                  />
-                  {fieldError && <span className="field-error" id={`${field.name}-error`}>{fieldError}</span>}
-                </div>
-              );
-            })}
-          </div>
+          <div className="field-review-legend" aria-label="Field evidence legend"><span className="evidence-verified">Verified</span><span className="evidence-uncertain">Uncertain</span><span className="evidence-missing">Missing</span><span className="evidence-conflict">Conflicting</span></div>
+          {fieldGroups.map((group) => (
+            <fieldset className="form-field-section" key={group.title}>
+              <legend>{group.title}</legend>
+              <div className="form-fields">
+                {group.names.map((name) => {
+                  const field = invoiceFields.find((item) => item.name === name);
+                  const fieldError = fieldErrorFor(field.name, errors);
+                  const reviewState = getFieldReviewState(field.name, record.editedInvoice[field.name], analysis);
+                  return (
+                    <div className={`field-group field-state-${reviewState.kind} ${fieldError ? "field-group-error" : ""}`} key={field.name}>
+                      <div className="field-label-row"><label htmlFor={field.name}>{field.label}{field.required && <span className="required-star"> *</span>}</label><span className={`field-state-badge evidence-${reviewState.kind}`}>{reviewState.label}</span></div>
+                      <input
+                        id={field.name}
+                        name={field.name}
+                        type={field.type}
+                        step={field.type === "number" ? "0.01" : undefined}
+                        min={field.type === "number" ? "0" : undefined}
+                        value={record.editedInvoice[field.name]}
+                        onChange={onFieldChange}
+                        placeholder={field.type === "number" ? "0.00" : field.type === "date" ? undefined : "Enter value"}
+                        aria-invalid={Boolean(fieldError)}
+                        aria-describedby={fieldError ? `${field.name}-error` : undefined}
+                        autoComplete="off"
+                        disabled={submitting || Boolean(record.submissionResult)}
+                      />
+                      <span className="field-source-copy">{reviewState.source}</span>
+                      {fieldError && <span className="field-error" id={`${field.name}-error`}>{fieldError}</span>}
+                    </div>
+                  );
+                })}
+              </div>
+            </fieldset>
+          ))}
 
           <div className={`validation-issues ${hasValidationIssues ? "has-issues" : ""}`} aria-live="polite">
             <div className="validation-issues-heading"><div className="validation-issues-icon"><Icon name={hasValidationIssues ? "alert" : "check"} size={16} /></div><div><strong>{hasValidationIssues ? "Review required fields" : "Validation checks"}</strong><span>{hasValidationIssues ? `${validationIssues.length || 1} issue${validationIssues.length === 1 ? "" : "s"} need attention` : "Required fields, amount totals, date, and GSTIN"}</span></div></div>
@@ -950,7 +1156,7 @@ function ReviewPage({
 
           <div className="form-actions">
             <button className="button button-secondary" onClick={onSave} disabled={submitting || saving || record.submissionStatus === "submitted"}>{saving ? <><span className="spinner spinner-dark" />Saving…</> : saved ? <><Icon name="check" size={16} />Changes saved</> : "Save changes"}</button>
-            <button className="button button-primary" onClick={onSubmit} disabled={!saved || errors.length > 0 || duplicateBlocked || record.submissionInProgress || submitting || saving || record.submissionStatus === "submitted"}>
+            <button className="button button-primary" onClick={onSubmit} disabled={!saved || errors.length > 0 || duplicateBlocked || documentReviewBlocked || record.submissionInProgress || submitting || saving || record.submissionStatus === "submitted"}>
               {isSubmittingRecord ? <><span className="spinner" />Submitting…</> : record.submissionStatus === "submitted" ? <>Submitted <Icon name="check" size={16} /></> : <>Submit to finance <Icon name="arrow" size={16} /></>}
             </button>
           </div>
@@ -968,8 +1174,94 @@ function ReviewPage({
         </section>
       </div>
 
-      <InvoiceActivityTimeline invoiceId={record.id} reloadKey={auditReloadKey} />
     </div>
+  );
+}
+
+const documentTypeLabels = {
+  tax_invoice: "Tax invoice",
+  credit_note: "Credit note",
+  debit_note: "Debit note",
+  eway_bill: "E-way bill",
+  purchase_order: "Purchase order",
+  delivery_challan: "Delivery challan",
+  supporting_document: "Supporting document",
+  unknown_or_unreadable: "Unknown or unreadable",
+};
+
+function DocumentAnalysisPanel({ analysis, acknowledged, reviewing, error, canAcknowledge, onAcknowledge, showAcknowledgement = false }) {
+  if (!analysis) return null;
+  const primaryCopyGroup = analysis.primary_copy_group_id;
+  const copyCount = analysis.copy_groups?.length || 0;
+  return (
+    <section className={`document-analysis ${analysis.review_required ? "document-analysis-review" : ""}`} aria-label="Document analysis">
+      <div className="document-analysis-heading">
+        <strong>Document analysis</strong>
+        <span>{analysis.page_count} page{analysis.page_count === 1 ? "" : "s"} · {copyCount} invoice copy group{copyCount === 1 ? "" : "s"} · {(analysis.supporting_documents || []).length} supporting</span>
+      </div>
+      <div className="document-page-list">
+        {(analysis.pages || []).map((page) => (
+          <div className="document-page-row" key={page.page_number}>
+            <span className="document-page-number">Page {page.page_number}</span>
+            <span className="document-page-description">
+              <strong>{page.candidate_type ? "Ambiguous · possible invoice" : documentTypeLabels[page.document_type] || "Unknown page"}</strong>
+              <small>{page.copy_type !== "unspecified" ? `${page.copy_type} copy` : page.copy_group_id ? "Invoice copy" : "Supporting page"} · OCR {Math.round((page.ocr_confidence || 0) * 100)}%</small>
+            </span>
+            {page.copy_group_id === primaryCopyGroup && <span className="primary-copy-badge">Best copy</span>}
+            {page.classification_evidence && <details className="classification-evidence"><summary>Evidence</summary><span>{page.classification_evidence.reason}</span>{page.classification_evidence.invoice_signals?.length > 0 && <span>Invoice cues · {page.classification_evidence.invoice_signals.join(", ")}</span>}{page.classification_evidence.eway_bill_signals?.length > 0 && <span>E-way cues · {page.classification_evidence.eway_bill_signals.join(", ")}</span>}</details>}
+          </div>
+        ))}
+      </div>
+      {(analysis.copy_groups || []).length > 0 && (
+        <div className="document-copy-groups">
+          <strong>Grouped invoice copies</strong>
+          {analysis.copy_groups.map((group) => (
+            <span key={group.copy_group_id}>
+              {group.copy_type === "unspecified" ? "Unlabelled copy" : `${group.copy_type} copy`}: page{group.page_numbers.length === 1 ? "" : "s"} {group.page_numbers.join(", ")}{group.copy_group_id === primaryCopyGroup ? " · selected for extraction" : ""}
+            </span>
+          ))}
+        </div>
+      )}
+      {(analysis.supporting_documents || []).length > 0 && (
+        <div className="document-supporting-list">
+          <strong>Supporting pages</strong>
+          {analysis.supporting_documents.map((page) => (
+            <span key={page.page_number}>Page {page.page_number}: {documentTypeLabels[page.document_type] || page.document_type}{page.eway_bill_number ? ` · E-way bill ${page.eway_bill_number}` : ""}{page.vehicle_number ? ` · Vehicle ${page.vehicle_number}` : ""}{page.transport_document_number ? ` · Transport document ${page.transport_document_number}` : ""}{page.transporter_name ? ` · ${page.transporter_name}` : ""}</span>
+          ))}
+        </div>
+      )}
+      {analysis.field_sources && Object.keys(analysis.field_sources).length > 0 && (
+        <details className="document-field-sources">
+          <summary>Field source pages</summary>
+          {Object.entries(analysis.field_sources).map(([field, source]) => (
+            <span key={field}>{field.replaceAll("_", " ")}: page {source.page_number}{source.low_confidence ? " · low confidence" : ""}</span>
+          ))}
+        </details>
+      )}
+      {(analysis.conflicts || []).length > 0 && (
+        <div className="document-conflicts" role="alert">
+          <strong>Conflicting copy details</strong>
+          {analysis.conflicts.map((conflict) => (
+            <span key={conflict.field}>{conflict.field.replaceAll("_", " ")}: {conflict.values.map((item) => `${item.value} (page ${item.page_numbers.join(", ")})`).join("; ")}</span>
+          ))}
+        </div>
+      )}
+      {(analysis.warnings || []).length > 0 && (
+        <ul className="document-analysis-warnings">
+          {analysis.warnings.map((warning) => <li key={warning}>{warning}</li>)}
+        </ul>
+      )}
+      {analysis.review_required && showAcknowledgement && (
+        <>
+          {canAcknowledge ? (
+            <button type="button" className="document-review-acknowledge" onClick={onAcknowledge} disabled={acknowledged || reviewing}>
+              {reviewing ? "Recording review…" : acknowledged ? "Document review acknowledged" : "I reviewed the pages and warnings"}
+            </button>
+          ) : <p className="document-review-save-note">Save this invoice to record your review acknowledgment.</p>}
+          {error && <p className="document-review-error" role="alert">Could not record review: {error}</p>}
+        </>
+      )}
+    </section>
   );
 }
 
@@ -1101,31 +1393,155 @@ function InvoiceActivityTimeline({ invoiceId, reloadKey }) {
   );
 }
 
-function HistoryPage({ reloadKey, onOpenRecord, onNavigate }) {
+function DuplicateIntelligencePage({ reloadKey, onOpenRecord }) {
+  const [matches, setMatches] = useState({ possible: [], confirmed: [] });
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [filter, setFilter] = useState("all");
+  const [search, setSearch] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([
+      axios.get(`${API_BASE_URL}/api/invoices`, { params: { duplicate_status: "possible_duplicate", limit: 100, offset: 0 } }),
+      axios.get(`${API_BASE_URL}/api/invoices`, { params: { duplicate_status: "confirmed_duplicate", limit: 100, offset: 0 } }),
+    ]).then(([possibleResponse, confirmedResponse]) => {
+      if (!cancelled) {
+        setError("");
+        setMatches({
+          possible: possibleResponse.data.items.map((item) => normalizeApiRecord(item)),
+          confirmed: confirmedResponse.data.items.map((item) => normalizeApiRecord(item)),
+        });
+      }
+    }).catch((requestError) => {
+      if (!cancelled) setError(getApiErrorMessage(requestError));
+    }).finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [reloadKey]);
+
+  const allMatches = [...matches.confirmed, ...matches.possible];
+  const filteredMatches = allMatches.filter((record) => {
+    if (filter !== "all" && record.duplicateStatus !== filter) return false;
+    const query = search.trim().toLowerCase();
+    return !query || `${record.editedInvoice.invoiceNumber} ${record.editedInvoice.vendorName}`.toLowerCase().includes(query);
+  });
+
+  return (
+    <div className="page-view duplicates-page">
+      <PageHeading eyebrow="IDENTITY MATCHES" title="Duplicate Intelligence" description="Review invoice identity matches from the existing duplicate detection rules." />
+      <section className="panel duplicate-intelligence-panel">
+        <div className="panel-heading"><div><h2>Identity review queue</h2><p>Compare invoice number, vendor, GSTIN, and saved match evidence</p></div></div>
+        <div className="duplicate-intelligence-controls">
+          <label className="history-search"><Icon name="search" size={17} /><input aria-label="Search duplicate invoices" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search invoice number or vendor" /></label>
+          <label className="filter-select-label"><span>Match status</span><select value={filter} onChange={(event) => setFilter(event.target.value)}><option value="all">All matches</option><option value="possible_duplicate">Possible</option><option value="confirmed_duplicate">Confirmed</option></select></label>
+        </div>
+        {error ? <div className="history-feedback history-error" role="alert"><h3>Duplicate matches are unavailable</h3><p>{error}</p></div> : loading ? <div className="loading-state"><span className="spinner spinner-dark" /><span>Loading duplicate matches…</span></div> : filteredMatches.length ? (
+          <div className="duplicate-intelligence-list">
+            {filteredMatches.map((record) => (
+              <article className={`duplicate-intelligence-record ${record.duplicateStatus === "confirmed_duplicate" ? "is-confirmed" : "is-possible"}`} key={record.id}>
+                <header><div><span className="record-overline">INVOICE RECORD #{record.id}</span><h3>{record.editedInvoice.invoiceNumber || "Invoice number unavailable"}</h3></div><DuplicateStatusBadge record={record} /></header>
+                <div className="duplicate-identity-grid">
+                  <div><span>Vendor</span><strong>{record.editedInvoice.vendorName || "—"}</strong></div>
+                  <div><span>Vendor GSTIN</span><strong>{record.editedInvoice.vendorGstin || "Unavailable"}</strong></div>
+                  <div><span>Invoice date</span><strong>{formatDate(record.editedInvoice.invoiceDate)}</strong></div>
+                  <div><span>Amount</span><strong>{formatCurrency(record.editedInvoice.totalAmount)}</strong></div>
+                </div>
+                {record.duplicateMatches?.length ? <div className="duplicate-comparison-list"><strong>Matched saved records</strong>{record.duplicateMatches.map((match) => {
+                  const invoiceNumberMatches = Boolean(record.editedInvoice.invoiceNumber && match.invoice_number && record.editedInvoice.invoiceNumber.trim().toUpperCase() === match.invoice_number.trim().toUpperCase());
+                  const gstinMatches = Boolean(record.editedInvoice.vendorGstin && match.vendor_gstin && record.editedInvoice.vendorGstin.replaceAll(" ", "").toUpperCase() === match.vendor_gstin.replaceAll(" ", "").toUpperCase());
+                  return <article key={match.invoice_id}><div><span>Invoice #{match.invoice_id}</span><strong>{match.invoice_number || "Number unavailable"}</strong></div><div><span>Vendor</span><strong>{match.vendor_name || "—"}</strong></div><div><span>GSTIN</span><strong>{match.vendor_gstin || "Unavailable"}</strong></div><div className="comparison-evidence"><span>Identity comparison</span><strong><i className={invoiceNumberMatches ? "comparison-match" : "comparison-different"}>Invoice number {invoiceNumberMatches ? "matches" : "differs"}</i><i className={gstinMatches ? "comparison-match" : "comparison-different"}>Vendor GSTIN {gstinMatches ? "matches" : "differs or is unavailable"}</i></strong><span>Detection evidence</span><strong>{match.evidence.join(" · ").replaceAll("_", " ") || "No evidence details"}</strong></div></article>;
+                })}</div> : <p className="empty-inline">No matched record details were returned.</p>}
+                <footer><span>{record.duplicateReviewDecision === "not_duplicate" ? `Reviewed as distinct · ${record.duplicateReviewReason || "Reason recorded"}` : record.duplicateStatus === "confirmed_duplicate" ? "Confirmed match · finance submission blocked" : "Possible match · review needed before submission"}</span><button className="button button-secondary" onClick={() => onOpenRecord(record)}>Open review <Icon name="arrow" size={14} /></button></footer>
+              </article>
+            ))}
+          </div>
+        ) : <div className="history-feedback"><span className="empty-icon"><Icon name="check" size={21} /></span><h3>No duplicate matches</h3><p>{search || filter !== "all" ? "No saved records match the current search and status filter." : "No possible or confirmed duplicate records are currently flagged."}</p></div>}
+      </section>
+    </div>
+  );
+}
+
+function AuditTrailPage({ reloadKey }) {
+  const [records, setRecords] = useState([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    axios.get(`${API_BASE_URL}/api/invoices`, { params: { include_archived: true, limit: 100, offset: 0 } })
+      .then((response) => {
+        if (cancelled) return;
+        setError("");
+        const items = response.data.items.map((item) => normalizeApiRecord(item));
+        setRecords(items);
+        setSelectedId((current) => items.some((item) => String(item.id) === String(current)) ? current : String(items[0]?.id || ""));
+      })
+      .catch((requestError) => { if (!cancelled) setError(getApiErrorMessage(requestError)); })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [reloadKey]);
+
+  const selectedRecord = records.find((record) => String(record.id) === String(selectedId));
+
+  return (
+    <div className="page-view audit-page">
+      <PageHeading eyebrow="APPEND-ONLY EVENT LOG" title="Audit Trail" description="Inspect recorded invoice creation, field changes, duplicate reviews, document acknowledgments, and finance attempts." />
+      <section className="panel audit-selection-panel">
+        <div><strong>Invoice record</strong><span>Events are loaded from the existing per-invoice audit endpoint.</span></div>
+        <label htmlFor="audit-invoice-select">Select invoice</label>
+        <select id="audit-invoice-select" value={selectedId} onChange={(event) => setSelectedId(event.target.value)} disabled={loading || records.length === 0}>
+          {records.length === 0 && <option value="">No saved invoices</option>}
+          {records.map((record) => <option key={record.id} value={record.id}>{record.editedInvoice.invoiceNumber || `Invoice ${record.id}`} · {record.editedInvoice.vendorName || "Vendor unavailable"}{record.archivedAt ? " · Archived" : ""}</option>)}
+        </select>
+      </section>
+      {error ? <div className="inline-alert" role="alert"><Icon name="alert" size={17} /><span>{error}</span></div> : loading ? <div className="loading-state"><span className="spinner spinner-dark" /><span>Loading invoice records…</span></div> : selectedRecord ? <InvoiceActivityTimeline invoiceId={selectedRecord.id} reloadKey={reloadKey} /> : <section className="panel empty-state page-empty-state"><span className="empty-icon"><Icon name="audit" size={23} /></span><h2>No audit events yet</h2><p>Save an invoice to create its first recorded activity event.</p></section>}
+    </div>
+  );
+}
+
+function HistoryPage({ reloadKey, archivingInvoiceId, onOpenRecord, onArchive, onNavigate }) {
   const limit = 10;
   const [search, setSearch] = useState("");
   const [validationFilter, setValidationFilter] = useState("");
   const [submissionFilter, setSubmissionFilter] = useState("");
+  const [duplicateFilter, setDuplicateFilter] = useState("");
   const [offset, setOffset] = useState(0);
   const [result, setResult] = useState({ items: [], total: 0 });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [retryCount, setRetryCount] = useState(0);
+  const hasLoadedRef = useRef(false);
+
+  const archiveAndRemove = async (record) => {
+    if (await onArchive(record)) {
+      setResult((current) => ({
+        ...current,
+        items: current.items.filter((item) => item.id !== record.id),
+        total: Math.max(0, current.total - 1),
+      }));
+      if (result.items.length === 1 && offset > 0) {
+        setOffset((current) => Math.max(0, current - limit));
+      }
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
     const timer = window.setTimeout(async () => {
-      setLoading(true);
+      setLoading(!hasLoadedRef.current);
       setError("");
       const params = { limit, offset };
       if (search.trim()) params.q = search.trim();
       if (validationFilter) params.validation_status = validationFilter;
       if (submissionFilter) params.submission_status = submissionFilter;
+      if (duplicateFilter) params.duplicate_status = duplicateFilter;
 
       try {
         const response = await axios.get(`${API_BASE_URL}/api/invoices`, { params });
         if (!cancelled) {
           setResult({ ...response.data, items: response.data.items.map((invoice) => normalizeApiRecord(invoice)) });
+          hasLoadedRef.current = true;
         }
       } catch (requestError) {
         if (!cancelled) setError(getApiErrorMessage(requestError));
@@ -1138,21 +1554,22 @@ function HistoryPage({ reloadKey, onOpenRecord, onNavigate }) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [search, validationFilter, submissionFilter, offset, reloadKey, retryCount]);
+  }, [search, validationFilter, submissionFilter, duplicateFilter, offset, reloadKey, retryCount]);
 
-  const hasFilters = Boolean(search || validationFilter || submissionFilter);
+  const hasFilters = Boolean(search || validationFilter || submissionFilter || duplicateFilter);
   const pageNumber = Math.floor(offset / limit) + 1;
   const pageCount = Math.max(1, Math.ceil(result.total / limit));
 
   return (
     <div className="page-view history-page">
-      <PageHeading eyebrow="Workspace records" title="Invoice history" description="Search, filter, and review invoices saved in the database." action={<button className="button button-primary" onClick={() => onNavigate("upload")}><Icon name="upload" size={16} />Upload invoice</button>} />
+      <PageHeading eyebrow="Workspace records" title="Invoice history" description="Search, filter, and review invoices saved in the database." action={<button className="button button-primary" onClick={() => onNavigate("workspace")}><Icon name="upload" size={16} />Upload invoice</button>} />
       <section className="panel history-panel">
         <div className="panel-heading history-panel-heading"><div><h2>Saved invoices</h2><p>{loading ? "Loading database records…" : `${result.total} invoice${result.total === 1 ? "" : "s"} found`}</p></div><span className="database-tag">SQLITE DATABASE</span></div>
         <div className="history-controls">
           <label className="history-search"><Icon name="search" size={17} /><input value={search} onChange={(event) => { setSearch(event.target.value); setOffset(0); }} placeholder="Search invoice number or vendor" aria-label="Search invoice number or vendor" /></label>
           <label className="filter-select-label"><span>Validation</span><select value={validationFilter} onChange={(event) => { setValidationFilter(event.target.value); setOffset(0); }}><option value="">All statuses</option><option value="valid">Validated</option><option value="needs_review">Needs review</option></select></label>
           <label className="filter-select-label"><span>Finance</span><select value={submissionFilter} onChange={(event) => { setSubmissionFilter(event.target.value); setOffset(0); }}><option value="">All statuses</option><option value="not_submitted">Not submitted</option><option value="submitted">Submitted</option></select></label>
+          <label className="filter-select-label"><span>Duplicates</span><select value={duplicateFilter} onChange={(event) => { setDuplicateFilter(event.target.value); setOffset(0); }}><option value="">All statuses</option><option value="no_duplicate">No match</option><option value="possible_duplicate">Possible</option><option value="confirmed_duplicate">Confirmed</option></select></label>
         </div>
         {error ? (
           <div className="history-feedback history-error" role="alert"><span className="empty-icon"><Icon name="alert" size={21} /></span><h3>Invoice history is unavailable</h3><p>{error}</p><button className="button button-secondary" onClick={() => setRetryCount((current) => current + 1)}>Try again</button></div>
@@ -1160,17 +1577,17 @@ function HistoryPage({ reloadKey, onOpenRecord, onNavigate }) {
           <div className="loading-state"><span className="spinner spinner-dark" /><span>Loading invoice history…</span></div>
         ) : result.items.length > 0 ? (
           <>
-            <InvoiceTable records={result.items} onOpen={onOpenRecord} />
+            <InvoiceTable records={result.items} onOpen={onOpenRecord} onArchive={archiveAndRemove} archivingInvoiceId={archivingInvoiceId} />
             <div className="pagination-bar"><span>Showing {offset + 1}–{Math.min(offset + result.items.length, result.total)} of {result.total}</span><div><button className="button button-secondary" onClick={() => setOffset(Math.max(0, offset - limit))} disabled={offset === 0}>Previous</button><span className="page-count">Page {pageNumber} of {pageCount}</span><button className="button button-secondary" onClick={() => setOffset(offset + limit)} disabled={offset + limit >= result.total}>Next</button></div></div>
           </>
         ) : hasFilters ? (
-          <div className="history-feedback"><span className="empty-icon"><Icon name="search" size={21} /></span><h3>No matching invoices</h3><p>Try another invoice number, vendor, or status filter.</p><button className="text-button" onClick={() => { setSearch(""); setValidationFilter(""); setSubmissionFilter(""); setOffset(0); }}>Clear filters</button></div>
+          <div className="history-feedback"><span className="empty-icon"><Icon name="search" size={21} /></span><h3>No matching invoices</h3><p>Try another invoice number, vendor, or status filter.</p><button className="text-button" onClick={() => { setSearch(""); setValidationFilter(""); setSubmissionFilter(""); setDuplicateFilter(""); setOffset(0); }}>Clear filters</button></div>
         ) : (
           <div className="empty-state history-empty">
             <span className="empty-icon"><Icon name="history" size={23} /></span>
             <h3>No saved invoices yet</h3>
             <p>Once you process and save an invoice, its details and status will be stored here.</p>
-            <button className="button button-secondary" onClick={() => onNavigate("upload")}><Icon name="upload" size={16} />Upload an invoice</button>
+            <button className="button button-secondary" onClick={() => onNavigate("workspace")}><Icon name="upload" size={16} />Upload an invoice</button>
           </div>
         )}
       </section>

@@ -7,7 +7,7 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 
 DATABASE_PATH = Path(__file__).resolve().parent / "invoices.db"
 DATABASE_URL = os.getenv("INVOICE_DATABASE_URL", f"sqlite:///{DATABASE_PATH}")
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 engine_options = {"pool_pre_ping": True}
 if DATABASE_URL.startswith("sqlite"):
@@ -134,6 +134,20 @@ def migrate_schema(database_engine=engine):
             connection.execute(text(
                 "INSERT INTO schema_migrations (version, name, applied_at) "
                 "VALUES (2, 'compact-invoice-number-index', CURRENT_TIMESTAMP)"
+            ))
+
+        if 3 not in applied_versions:
+            columns = {column["name"] for column in inspect(connection).get_columns("invoices")}
+            if "archived_at" not in columns:
+                connection.exec_driver_sql(
+                    "ALTER TABLE invoices ADD COLUMN archived_at DATETIME"
+                )
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_invoices_archived_at ON invoices (archived_at)"
+            )
+            connection.execute(text(
+                "INSERT INTO schema_migrations (version, name, applied_at) "
+                "VALUES (3, 'invoice-soft-archive', CURRENT_TIMESTAMP)"
             ))
 
 

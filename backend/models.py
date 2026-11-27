@@ -49,6 +49,7 @@ class InvoiceRecord(Base):
     duplicate_reviewed_at = Column(DateTime(timezone=True), nullable=True)
 
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now, index=True)
+    archived_at = Column(DateTime(timezone=True), nullable=True, index=True)
     updated_at = Column(
         DateTime(timezone=True),
         nullable=False,
