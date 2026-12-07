@@ -1,29 +1,42 @@
 
+import json
+import logging
 import os
+import tempfile
 import uuid
-import shutil
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Literal
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import func, or_
+from fastapi.responses import FileResponse, RedirectResponse
+from pydantic import ValidationError
+from sqlalchemy import func, or_, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from audit import add_audit_event, changed_field_values
-from database import get_db, init_db
+from config import ALLOWED_ORIGINS, APP_ENV
+from database import engine, get_db, verify_schema
 from invoice_duplicate_detection import (
     detect_duplicate_candidates,
     duplicate_review_matches_current,
     normalized_identity_fields,
+)
+from document_understanding import (
+    add_extraction_field_evidence,
+    analyze_document_pages,
+    select_extraction_lines,
 )
 from invoice_schema import (
     FinanceSubmissionRequest,
     FinanceSubmissionResponse,
     DuplicateCheckResponse,
     DuplicateReviewRequest,
+    DocumentReviewAcknowledgement,
     InvoiceAuditEventResponse,
     InvoiceData,
     InvoiceListResponse,
@@ -32,37 +45,100 @@ from invoice_schema import (
     InvoiceRecordUpdate,
     InvoiceStatsResponse,
 )
-from ocr_service import extract_text
-from invoice_extraction import extract_invoice_fields
-from invoice_validation import validate_invoice
+from invoice_upload import (
+    MAX_UPLOAD_SIZE_BYTES,
+    UPLOAD_CHUNK_SIZE,
+    DocumentProcessingError,
+    UploadValidationError,
+    detect_and_validate_upload,
+    extract_document_text,
+)
+from document_storage import (
+    LocalDocumentStorage,
+    DocumentStorage,
+    DocumentStorageError,
+    get_document_storage,
+    new_document_key,
+)
+from invoice_extraction import MODEL_NAME, OLLAMA_BASE_URL, extract_invoice_fields
+from invoice_validation import validate_financial_integrity, validate_invoice
 from models import InvoiceAuditEvent, InvoiceRecord
 
 app = FastAPI(
     title="Invoice Processing API",
     description="OCR and LLM-based invoice processing system",
-    version="1.0.0"
+    version="1.0.0",
+    docs_url=None if APP_ENV == "production" else "/docs",
+    redoc_url=None if APP_ENV == "production" else "/redoc",
+    openapi_url=None if APP_ENV == "production" else "/openapi.json",
 )
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:5174",
-        "http://127.0.0.1:5174"
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+logger = logging.getLogger(__name__)
+
+
+def validate_production_configuration():
+    if APP_ENV != "production":
+        return
+    if not ALLOWED_ORIGINS:
+        raise RuntimeError("CORS_ORIGINS must contain at least one trusted HTTPS frontend origin.")
+    if engine.dialect.name != "sqlite":
+        raise RuntimeError("This deployment keeps invoice data in local SQLite; configure a SQLite INVOICE_DATABASE_URL.")
+    database_path = engine.url.database
+    if (
+        not os.getenv("INVOICE_DATABASE_URL", "").strip()
+        or not database_path
+        or database_path == ":memory:"
+        or not Path(database_path).expanduser().is_absolute()
+    ):
+        raise RuntimeError(
+            "Set INVOICE_DATABASE_URL to the existing SQLite database using an absolute path."
+        )
+    if os.getenv("INVOICE_STORAGE_BACKEND", "").strip().lower() != "local":
+        raise RuntimeError("This deployment requires INVOICE_STORAGE_BACKEND=local.")
+    document_storage_path = os.getenv("INVOICE_DOCUMENT_STORAGE_PATH", "").strip()
+    if not document_storage_path or not Path(document_storage_path).expanduser().is_absolute():
+        raise RuntimeError(
+            "Set INVOICE_DOCUMENT_STORAGE_PATH to the existing local document-storage path using an absolute path."
+        )
+    try:
+        storage = get_document_storage()
+    except DocumentStorageError as error:
+        raise RuntimeError("Local document storage configuration is incomplete.") from error
+    if not isinstance(storage, LocalDocumentStorage):
+        raise RuntimeError("This deployment requires local invoice document storage.")
+
+    ollama_url = urlsplit(OLLAMA_BASE_URL)
+    if (
+        ollama_url.scheme != "http"
+        or ollama_url.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or not MODEL_NAME
+    ):
+        raise RuntimeError(
+            "This deployment requires a configured local Ollama endpoint and model."
+        )
 
 
 @app.on_event("startup")
 def initialize_database():
-    init_db()
+    validate_production_configuration()
+    verify_schema()
 
-UPLOAD_DIR = "uploads"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
-ALLOWED_EXTENSIONS = {".png", ".jpg", ".jpeg"}
+
+@app.middleware("http")
+async def set_api_response_headers(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    return response
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=list(ALLOWED_ORIGINS),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Idempotency-Key", "X-Invoice-ID"],
+)
 
 
 @app.get("/")
@@ -74,6 +150,8 @@ def home():
 
 @app.get("/health")
 def health():
+    with engine.connect() as connection:
+        connection.execute(text("SELECT 1"))
     return {
         "status": "healthy"
     }
@@ -81,48 +159,115 @@ def health():
 
 @app.post("/api/invoice/upload")
 async def upload_invoice(file: UploadFile = File(...), db: Session = Depends(get_db)):
-
-    extension = os.path.splitext(file.filename or "")[1].lower()
-
-    if extension not in ALLOWED_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail="Only PNG and JPG files are supported currently."
-        )
-
-    file_path = os.path.join(
-        UPLOAD_DIR,
-        f"{uuid.uuid4()}{extension}"
-    )
-
+    original_filename = os.path.basename((file.filename or "invoice").replace("\\", "/"))
     try:
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        with tempfile.TemporaryDirectory(prefix="invoice-upload-") as upload_directory:
+            extension = os.path.splitext(original_filename)[1].lower()
+            file_path = os.path.join(upload_directory, f"source{extension}")
+            uploaded_size = 0
+            with open(file_path, "xb") as staged_file:
+                while chunk := await file.read(UPLOAD_CHUNK_SIZE):
+                    uploaded_size += len(chunk)
+                    if uploaded_size > MAX_UPLOAD_SIZE_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="The file is larger than the 20 MB upload limit.",
+                        )
+                    staged_file.write(chunk)
 
-        # PaddleOCR and the Ollama request are synchronous and can take a while.
-        # Keep them off the event loop so health and other requests stay responsive.
-        extracted_data = await run_in_threadpool(extract_text, file_path)
-        structured_invoice = await run_in_threadpool(
-            extract_invoice_fields, extracted_data
-        )
-        validation_result = validate_invoice(structured_invoice)
-        duplicate_check = detect_duplicate_candidates(db, structured_invoice)
+            if uploaded_size == 0:
+                raise HTTPException(status_code=400, detail="The uploaded file is empty.")
 
-        return {
-            "message": "Invoice processed successfully",
-            "filename": file.filename,
-            "extracted_text": extracted_data,
-            "structured_invoice": structured_invoice,
-            "validation": validation_result,
-            "duplicate_check": duplicate_check,
-        }
+            try:
+                document_kind = detect_and_validate_upload(file_path, original_filename, file.content_type)
+            except UploadValidationError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from None
 
-    except Exception as error:
-        raise HTTPException(
-            status_code=500,
-            detail=f"OCR processing failed: {str(error)}"
-        )
+            try:
+                extracted_data = await run_in_threadpool(extract_document_text, file_path, document_kind)
+            except UploadValidationError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from None
+            except DocumentProcessingError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from None
+            except Exception:
+                logger.exception("OCR failed while processing uploaded document")
+                raise HTTPException(
+                    status_code=422,
+                    detail="OCR could not process this document. Try a clearer image or PDF.",
+                ) from None
 
+            if not extracted_data or not any(
+                isinstance(item, dict) and item.get("text") and not item.get("page_marker")
+                for item in extracted_data
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="No readable text was found in the document. Upload a clearer invoice.",
+                )
+
+            document_analysis = analyze_document_pages(extracted_data)
+            invoice_page_types = {"tax_invoice", "credit_note", "debit_note"}
+            if not any(
+                page["document_type"] in invoice_page_types
+                or page.get("candidate_type") in invoice_page_types
+                for page in document_analysis["pages"]
+            ):
+                classified = ", ".join(
+                    f"page {page['page_number']}: {page['document_type'].replace('_', ' ')}"
+                    for page in document_analysis["pages"]
+                )
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "message": f"No invoice, credit note, or debit note page was identified. Classified pages: {classified or 'none'}. Upload a clearer invoice document.",
+                        "document_analysis": document_analysis,
+                    },
+                )
+            if document_analysis["multiple_invoices_detected"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "message": document_analysis["multiple_invoice_message"],
+                        "document_analysis": document_analysis,
+                    },
+                )
+
+            extraction_lines = select_extraction_lines(extracted_data, document_analysis)
+            try:
+                structured_invoice = await run_in_threadpool(extract_invoice_fields, extraction_lines)
+                structured_invoice = add_extraction_field_evidence(document_analysis, structured_invoice, extracted_data)
+            except Exception:
+                logger.exception("Invoice field extraction failed")
+                raise HTTPException(
+                    status_code=503,
+                    detail="Invoice field extraction failed. Check the extraction service at OLLAMA_BASE_URL and ensure the configured Ollama model is available.",
+                ) from None
+
+            try:
+                validation_result = validate_invoice(structured_invoice)
+                validation_result["financial_integrity"] = validate_financial_integrity(structured_invoice)
+                duplicate_check = detect_duplicate_candidates(db, structured_invoice)
+            except Exception:
+                logger.exception("Invoice validation or duplicate checking failed")
+                raise HTTPException(
+                    status_code=500,
+                    detail="The document was read, but invoice checks could not be completed. Please retry.",
+                ) from None
+
+            return {
+                "message": "Invoice processed successfully",
+                "filename": original_filename,
+                "extracted_text": extracted_data,
+                "structured_invoice": structured_invoice,
+                "document_analysis": document_analysis,
+                "validation": validation_result,
+                "duplicate_check": duplicate_check,
+            }
+    except HTTPException:
+        raise
+    except OSError:
+        logger.exception("Could not stage uploaded invoice document")
+        raise HTTPException(status_code=500, detail="The uploaded document could not be staged for processing.") from None
     finally:
         await file.close()
 
@@ -131,6 +276,7 @@ def apply_validation(record: InvoiceRecord, invoice_data: dict) -> None:
     result = validate_invoice(invoice_data)
     record.validation_status = "valid" if result["is_valid"] else "needs_review"
     record.validation_issues = result["issues"]
+    record.financial_integrity = validate_financial_integrity(invoice_data)
 
 
 def apply_normalized_identity(record: InvoiceRecord, invoice_data: dict) -> None:
@@ -227,6 +373,13 @@ def commit_or_rollback(db: Session, message: str) -> None:
         raise HTTPException(status_code=500, detail=message) from error
 
 
+def get_active_invoice(db: Session, invoice_id: int) -> InvoiceRecord:
+    record = db.get(InvoiceRecord, invoice_id)
+    if record is None or record.archived_at is not None:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    return record
+
+
 def record_invoice_data(record: InvoiceRecord) -> dict:
     return {
         field: getattr(record, field)
@@ -246,7 +399,10 @@ def request_matches_saved_invoice(request_data: dict, record: InvoiceRecord) -> 
         if normalized_request != normalized_saved:
             return False
 
-    for field in ("subtotal", "cgst", "sgst", "igst", "total_amount"):
+    for field in (
+        "subtotal", "taxable_amount", "cgst", "sgst", "igst", "total_amount",
+        "discount", "additional_charges", "freight", "tax_rate",
+    ):
         request_value = request_data.get(field)
         saved_value = getattr(record, field)
         try:
@@ -259,6 +415,10 @@ def request_matches_saved_invoice(request_data: dict, record: InvoiceRecord) -> 
                 return False
         except (InvalidOperation, ValueError):
             return False
+    if request_data.get("line_items", []) != (record.line_items or []):
+        return False
+    if request_data.get("tax_rate_type") != record.tax_rate_type:
+        return False
     return True
 
 
@@ -277,7 +437,8 @@ def create_invoice_record(
     begin_immediate_transaction(db)
     if idempotency_key:
         existing = db.query(InvoiceRecord).filter(
-            InvoiceRecord.idempotency_key == idempotency_key
+            InvoiceRecord.idempotency_key == idempotency_key,
+            InvoiceRecord.archived_at.is_(None),
         ).first()
         if existing is not None:
             return existing
@@ -295,7 +456,8 @@ def create_invoice_record(
         db.rollback()
         if idempotency_key:
             existing = db.query(InvoiceRecord).filter(
-                InvoiceRecord.idempotency_key == idempotency_key
+                InvoiceRecord.idempotency_key == idempotency_key,
+                InvoiceRecord.archived_at.is_(None),
             ).first()
             if existing is not None:
                 return existing
@@ -310,6 +472,154 @@ def create_invoice_record(
     return record
 
 
+def cleanup_uncommitted_document(storage: DocumentStorage, key: str) -> None:
+    try:
+        storage.delete(key)
+    except DocumentStorageError:
+        logger.exception("Could not clean up an uncommitted invoice document: %s", key)
+
+
+@app.post(
+    "/api/invoices/with-document",
+    response_model=InvoiceRecordResponse,
+    status_code=201,
+    tags=["Invoice history"],
+    summary="Create an invoice record with its original document",
+)
+def create_invoice_record_with_document(
+    invoice_json: str = Form(...),
+    file: UploadFile = File(...),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=128),
+    db: Session = Depends(get_db),
+):
+    try:
+        invoice_data = InvoiceRecordCreate.model_validate(json.loads(invoice_json))
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=422, detail="Invoice data must be valid JSON.") from None
+    except ValidationError as error:
+        raise HTTPException(
+            status_code=422,
+            detail=error.errors(include_input=False),
+        ) from None
+
+    original_filename = os.path.basename((file.filename or "invoice").replace("\\", "/"))
+    if len(original_filename) > 255:
+        raise HTTPException(status_code=422, detail="The invoice filename is too long.")
+    invoice_data.source_filename = original_filename
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="invoice-document-save-") as directory:
+            extension = os.path.splitext(original_filename)[1].lower()
+            file_path = os.path.join(directory, f"source{extension}")
+            uploaded_size = 0
+            with open(file_path, "xb") as staged_file:
+                while chunk := file.file.read(UPLOAD_CHUNK_SIZE):
+                    uploaded_size += len(chunk)
+                    if uploaded_size > MAX_UPLOAD_SIZE_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="The file is larger than the 20 MB upload limit.",
+                        )
+                    staged_file.write(chunk)
+
+            if uploaded_size == 0:
+                raise HTTPException(status_code=400, detail="The uploaded file is empty.")
+
+            try:
+                document_kind = detect_and_validate_upload(
+                    file_path,
+                    original_filename,
+                    file.content_type,
+                )
+            except UploadValidationError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from None
+
+            existing = None
+            if idempotency_key:
+                existing = db.query(InvoiceRecord).filter(
+                    InvoiceRecord.idempotency_key == idempotency_key,
+                    InvoiceRecord.archived_at.is_(None),
+                ).first()
+            if existing is not None:
+                return existing
+
+            try:
+                storage = get_document_storage()
+            except DocumentStorageError as error:
+                raise HTTPException(status_code=503, detail=str(error)) from error
+
+            object_key = new_document_key()
+            content_type = {
+                "pdf": "application/pdf",
+                "png": "image/png",
+                "jpeg": "image/jpeg",
+            }[document_kind]
+            try:
+                storage.put_file(object_key, file_path, content_type)
+            except DocumentStorageError as error:
+                cleanup_uncommitted_document(storage, object_key)
+                raise HTTPException(
+                    status_code=503,
+                    detail="Invoice document storage is unavailable. The invoice was not saved; retry after storage recovers.",
+                ) from error
+
+            committed = False
+            try:
+                begin_immediate_transaction(db)
+                if idempotency_key:
+                    existing = db.query(InvoiceRecord).filter(
+                        InvoiceRecord.idempotency_key == idempotency_key,
+                        InvoiceRecord.archived_at.is_(None),
+                    ).first()
+                    if existing is not None:
+                        return existing
+
+                values = invoice_data.model_dump(exclude={"source_filename"})
+                record = create_invoice_record_and_events(
+                    db,
+                    values,
+                    source_filename=original_filename,
+                    idempotency_key=idempotency_key,
+                )
+                record.document_storage_backend = storage.backend_name
+                record.document_storage_key = object_key
+                record.document_content_type = content_type
+                record.document_size_bytes = uploaded_size
+                db.commit()
+                committed = True
+                db.refresh(record)
+                return record
+            except IntegrityError as error:
+                db.rollback()
+                if idempotency_key:
+                    existing = db.query(InvoiceRecord).filter(
+                        InvoiceRecord.idempotency_key == idempotency_key,
+                        InvoiceRecord.archived_at.is_(None),
+                    ).first()
+                    if existing is not None:
+                        return existing
+                raise HTTPException(status_code=409, detail="Invoice record already exists") from error
+            except SQLAlchemyError as error:
+                db.rollback()
+                raise HTTPException(
+                    status_code=500,
+                    detail="Invoice and document could not be saved to the database.",
+                ) from error
+            finally:
+                if not committed:
+                    cleanup_uncommitted_document(storage, object_key)
+    except HTTPException:
+        raise
+    except OSError as error:
+        logger.exception("Could not stage invoice document for persistence")
+        raise HTTPException(
+            status_code=500,
+            detail="The uploaded document could not be staged for storage.",
+        ) from error
+    finally:
+        file.file.close()
+
+
 @app.get(
     "/api/invoices/stats",
     response_model=InvoiceStatsResponse,
@@ -317,22 +627,27 @@ def create_invoice_record(
     summary="Get invoice dashboard statistics",
 )
 def get_invoice_stats(db: Session = Depends(get_db)):
-    total = db.query(func.count(InvoiceRecord.id)).scalar() or 0
-    pending = db.query(func.count(InvoiceRecord.id)).filter(
+    active = db.query(InvoiceRecord).filter(InvoiceRecord.archived_at.is_(None))
+    total = active.with_entities(func.count(InvoiceRecord.id)).scalar() or 0
+    pending = active.filter(
         InvoiceRecord.validation_status == "needs_review",
         InvoiceRecord.submission_status != "submitted",
-    ).scalar() or 0
-    validated = db.query(func.count(InvoiceRecord.id)).filter(
+    ).with_entities(func.count(InvoiceRecord.id)).scalar() or 0
+    validated = active.filter(
         InvoiceRecord.validation_status == "valid"
-    ).scalar() or 0
-    submitted = db.query(func.count(InvoiceRecord.id)).filter(
+    ).with_entities(func.count(InvoiceRecord.id)).scalar() or 0
+    submitted = active.filter(
         InvoiceRecord.submission_status == "submitted"
-    ).scalar() or 0
+    ).with_entities(func.count(InvoiceRecord.id)).scalar() or 0
+    duplicate_alerts = active.filter(
+        InvoiceRecord.duplicate_status.in_(["possible_duplicate", "confirmed_duplicate"])
+    ).with_entities(func.count(InvoiceRecord.id)).scalar() or 0
     return InvoiceStatsResponse(
         total_invoices=total,
         pending_review=pending,
         validated=validated,
         submitted=submitted,
+        duplicate_alerts=duplicate_alerts,
     )
 
 
@@ -346,11 +661,15 @@ def list_invoice_records(
     q: str | None = Query(default=None, description="Search invoice number or vendor"),
     validation_status: Literal["valid", "needs_review"] | None = None,
     submission_status: Literal["not_submitted", "submitted"] | None = None,
+    duplicate_status: Literal["no_duplicate", "possible_duplicate", "confirmed_duplicate"] | None = None,
+    include_archived: bool = Query(default=False, description="Include archived invoices for audit browsing"),
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ):
     query = db.query(InvoiceRecord)
+    if not include_archived:
+        query = query.filter(InvoiceRecord.archived_at.is_(None))
     search = q.strip().lower() if q else ""
     if search:
         query = query.filter(or_(
@@ -361,10 +680,13 @@ def list_invoice_records(
         query = query.filter(InvoiceRecord.validation_status == validation_status)
     if submission_status:
         query = query.filter(InvoiceRecord.submission_status == submission_status)
+    if duplicate_status:
+        query = query.filter(InvoiceRecord.duplicate_status == duplicate_status)
 
     total = query.count()
+    sort_timestamp = InvoiceRecord.updated_at if include_archived else InvoiceRecord.created_at
     items = (
-        query.order_by(InvoiceRecord.created_at.desc(), InvoiceRecord.id.desc())
+        query.order_by(sort_timestamp.desc(), InvoiceRecord.id.desc())
         .offset(offset)
         .limit(limit)
         .all()
@@ -379,10 +701,126 @@ def list_invoice_records(
     summary="Get invoice details",
 )
 def get_invoice_record(invoice_id: int, db: Session = Depends(get_db)):
-    record = db.get(InvoiceRecord, invoice_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail="Invoice not found")
-    return record
+    return get_active_invoice(db, invoice_id)
+
+
+@app.get(
+    "/api/invoices/{invoice_id}/document",
+    tags=["Invoice documents"],
+    summary="Access the original invoice document",
+)
+def get_invoice_document(invoice_id: int, db: Session = Depends(get_db)):
+    record = get_active_invoice(db, invoice_id)
+    if not record.document_storage_key or not record.document_storage_backend:
+        raise HTTPException(status_code=404, detail="Invoice document not found.")
+
+    try:
+        storage = get_document_storage()
+    except DocumentStorageError:
+        logger.exception("Invoice document storage is unavailable.")
+        raise HTTPException(status_code=503, detail="Invoice document storage is unavailable.") from None
+
+    if storage.backend_name != record.document_storage_backend:
+        raise HTTPException(status_code=503, detail="Invoice document storage configuration has changed.")
+
+    if isinstance(storage, LocalDocumentStorage):
+        try:
+            path = storage.get_path(record.document_storage_key)
+        except DocumentStorageError:
+            raise HTTPException(status_code=404, detail="Invoice document not found.") from None
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Invoice document not found.")
+        return FileResponse(
+            path,
+            media_type=record.document_content_type or "application/octet-stream",
+            filename=record.source_filename or f"invoice-{record.id}",
+            headers={
+                "Cache-Control": "no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    try:
+        signed_url = storage.create_download_url(record.document_storage_key, expires_in=60)
+    except DocumentStorageError:
+        logger.exception("Could not create an invoice document URL.")
+        raise HTTPException(status_code=503, detail="Invoice document could not be opened.") from None
+    return RedirectResponse(
+        signed_url,
+        status_code=302,
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
+
+
+@app.delete(
+    "/api/invoices/{invoice_id}",
+    status_code=204,
+    tags=["Invoice history"],
+    summary="Archive an invoice from active history",
+)
+def archive_invoice_record(invoice_id: int, db: Session = Depends(get_db)):
+    try:
+        begin_immediate_transaction(db)
+        record = get_active_invoice(db, invoice_id)
+        if record.submission_in_progress:
+            raise HTTPException(
+                status_code=409,
+                detail="Invoice cannot be archived while a finance submission is in progress",
+            )
+
+        archived_at = datetime.now(timezone.utc)
+        record.archived_at = archived_at
+        record.updated_at = archived_at
+        # An archived row should not reserve an idempotency key for a future upload.
+        record.idempotency_key = None
+        add_audit_event(
+            db,
+            record,
+            "invoice_archived",
+            "Invoice archived from active history.",
+            {"archived_at": archived_at.isoformat()},
+        )
+        db.flush()
+
+        active_records = db.query(InvoiceRecord).filter(
+            InvoiceRecord.archived_at.is_(None),
+            InvoiceRecord.id != record.id,
+        ).all()
+        for candidate in active_records:
+            previous_status = candidate.duplicate_status
+            previous_matches = candidate.duplicate_matches or []
+            duplicate_check = detect_duplicate_candidates(
+                db,
+                record_invoice_data(candidate),
+                exclude_invoice_id=candidate.id,
+            )
+            apply_duplicate_check(candidate, duplicate_check)
+            current_matches = candidate.duplicate_matches or []
+            if previous_status != candidate.duplicate_status or previous_matches != current_matches:
+                candidate.updated_at = archived_at
+                add_audit_event(
+                    db,
+                    candidate,
+                    "duplicate_rechecked",
+                    "Duplicate matches were refreshed after an invoice was archived.",
+                    {
+                        "archived_invoice_id": record.id,
+                        "previous_classification": previous_status,
+                        "classification": candidate.duplicate_status,
+                        "previous_matches": previous_matches,
+                        "matches": current_matches,
+                    },
+                )
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except SQLAlchemyError as error:
+        db.rollback()
+        logger.exception("Invoice archival failed for invoice %s", invoice_id)
+        raise HTTPException(status_code=500, detail="Invoice could not be archived") from error
+    return Response(status_code=204)
 
 
 @app.get(
@@ -403,6 +841,28 @@ def get_invoice_audit(invoice_id: int, db: Session = Depends(get_db)):
 
 
 @app.post(
+    "/api/invoices/{invoice_id}/document-review",
+    tags=["Invoice audit"],
+    summary="Record that page classifications and extraction warnings were reviewed",
+)
+def acknowledge_document_review(
+    invoice_id: int,
+    review: DocumentReviewAcknowledgement,
+    db: Session = Depends(get_db),
+):
+    record = get_active_invoice(db, invoice_id)
+    add_audit_event(
+        db,
+        record,
+        "document_reviewed",
+        "Document pages, copy grouping, and extraction warnings were reviewed.",
+        review.model_dump(),
+    )
+    commit_or_rollback(db, "Document review could not be recorded")
+    return {"invoice_id": invoice_id, "message": "Document review recorded."}
+
+
+@app.post(
     "/api/invoices/{invoice_id}/duplicate-review",
     response_model=InvoiceRecordResponse,
     tags=["Invoice history"],
@@ -414,9 +874,7 @@ def review_possible_duplicate(
     db: Session = Depends(get_db),
 ):
     begin_immediate_transaction(db)
-    record = db.get(InvoiceRecord, invoice_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail="Invoice not found")
+    record = get_active_invoice(db, invoice_id)
     if record.duplicate_status != "possible_duplicate":
         raise HTTPException(status_code=409, detail="Only possible duplicates can be reviewed as distinct")
     if not review.reason.strip():
@@ -464,9 +922,7 @@ def update_invoice_record(
     db: Session = Depends(get_db),
 ):
     begin_immediate_transaction(db)
-    record = db.get(InvoiceRecord, invoice_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail="Invoice not found")
+    record = get_active_invoice(db, invoice_id)
     if record.submission_status == "submitted":
         raise HTTPException(status_code=409, detail="Submitted invoices are read-only")
     if record.submission_in_progress:
@@ -505,6 +961,7 @@ def find_or_create_submission_invoice(db: Session, invoice_data: dict) -> Invoic
         candidates = (
             db.query(InvoiceRecord)
             .filter(InvoiceRecord.invoice_number_normalized == invoice_number)
+            .filter(InvoiceRecord.archived_at.is_(None))
             .order_by(InvoiceRecord.id.asc())
             .all()
         )
@@ -564,9 +1021,7 @@ def submit_invoice(
         # Keep the legacy request body working while ensuring every attempt is auditable.
         record = find_or_create_submission_invoice(db, invoice_data)
     else:
-        record = db.get(InvoiceRecord, invoice_id)
-        if record is None:
-            raise HTTPException(status_code=404, detail="Invoice not found")
+        record = get_active_invoice(db, invoice_id)
         if not request_matches_saved_invoice(invoice_data, record):
             attempt_id = uuid.uuid4().hex
             add_audit_event(

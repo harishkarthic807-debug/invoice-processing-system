@@ -10,9 +10,12 @@ venv/
 .env
 .env.*
 !.env.example
+!backend/.env.example
+!frontend/.env.example
 
 # Invoice files
 backend/uploads/
+backend/local_document_store/
 backend/*.db
 backend/*.db-shm
 backend/*.db-wal
