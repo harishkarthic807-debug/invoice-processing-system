@@ -1,13 +1,15 @@
 
 import json
+import os
 import urllib.request
 import urllib.error
 
 from invoice_schema import InvoiceData
 
 
-OLLAMA_URL = "http://localhost:11434/api/chat"
-MODEL_NAME = "qwen2.5:3b"
+OLLAMA_BASE_URL = (os.getenv("OLLAMA_BASE_URL") or "http://127.0.0.1:11434").strip().rstrip("/")
+OLLAMA_URL = f"{OLLAMA_BASE_URL}/api/chat"
+MODEL_NAME = (os.getenv("OLLAMA_MODEL") or "qwen2.5:3b").strip()
 
 
 def extract_invoice_fields(ocr_results):
@@ -39,10 +41,17 @@ Return ONLY valid JSON with these exact keys:
     "vendor_gstin": null,
     "customer_name": null,
     "subtotal": null,
+    "taxable_amount": null,
     "cgst": null,
     "sgst": null,
     "igst": null,
-    "total_amount": null
+    "total_amount": null,
+    "discount": null,
+    "additional_charges": null,
+    "freight": null,
+    "tax_rate": null,
+    "tax_rate_type": null,
+    "line_items": []
 }}
 
 Rules:
@@ -53,6 +62,8 @@ Rules:
 5. Convert dates to YYYY-MM-DD format.
 6. Do not confuse subtotal with total amount.
 7. Extract only information supported by the OCR text.
+8. Extract explicit discounts, additional charges/freight, stated GST rate, and line items when legible. A line item uses description, quantity, unit_price, and amount; use null for unknown values and never infer missing amounts.
+9. Set tax_rate_type to "combined" only when the source identifies a combined GST rate, or "individual" only when it identifies a component rate. Otherwise use null; do not infer rate semantics.
 
 OCR TEXT:
 {invoice_text}
@@ -94,7 +105,8 @@ OCR TEXT:
 
     except urllib.error.URLError as error:
         raise RuntimeError(
-            f"Could not connect to Ollama: {error}"
+            f"Could not connect to Ollama at {OLLAMA_BASE_URL}. Set OLLAMA_BASE_URL "
+            f"and ensure model {MODEL_NAME} is available: {error}"
         ) from error
 
     except (KeyError, TypeError, ValueError) as error:

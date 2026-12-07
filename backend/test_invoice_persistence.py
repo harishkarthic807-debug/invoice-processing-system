@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -15,6 +16,11 @@ from PIL import Image
 
 _TEST_DIRECTORY = tempfile.TemporaryDirectory(prefix="invoice-history-tests-")
 os.environ["INVOICE_DATABASE_URL"] = f"sqlite:///{Path(_TEST_DIRECTORY.name) / 'invoices-test.db'}"
+os.environ["APP_ENV"] = "development"
+os.environ["CORS_ORIGINS"] = "http://localhost:5173"
+_DOCUMENT_STORAGE_DIRECTORY = Path(_TEST_DIRECTORY.name) / "invoice-documents"
+os.environ["INVOICE_STORAGE_BACKEND"] = "local"
+os.environ["INVOICE_DOCUMENT_STORAGE_PATH"] = str(_DOCUMENT_STORAGE_DIRECTORY)
 
 # API persistence tests do not need to initialize the OCR engine.
 _ocr_stub = types.ModuleType("ocr_service")
@@ -23,9 +29,11 @@ sys.modules["ocr_service"] = _ocr_stub
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
 from database import DATABASE_URL, SessionLocal, engine, init_db
+from document_storage import DocumentStorageError, LocalDocumentStorage
 from invoice_duplicate_detection import (
     normalize_invoice_number,
     normalize_invoice_number_compact,
@@ -75,9 +83,9 @@ def make_pdf_bytes(page_count):
 class InvoicePersistenceApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.client = TestClient(app)
-        cls.client.__enter__()
         init_db()
+        cls.client = TestClient(app, headers={"Origin": "http://localhost:5173"})
+        cls.client.__enter__()
 
     @classmethod
     def tearDownClass(cls):
@@ -90,6 +98,136 @@ class InvoicePersistenceApiTests(unittest.TestCase):
             session.query(InvoiceAuditEvent).delete()
             session.query(InvoiceRecord).delete()
             session.commit()
+
+    def test_production_configuration_requires_local_services(self):
+        with patch.object(main_module, "APP_ENV", "production"), patch.object(
+            main_module, "ALLOWED_ORIGINS", ()
+        ), patch.object(main_module, "engine") as production_engine:
+            production_engine.url.database = "/tmp/invoices.db"
+            with self.assertRaisesRegex(RuntimeError, "CORS_ORIGINS"):
+                main_module.validate_production_configuration()
+
+            main_module.ALLOWED_ORIGINS = ("https://frontend.example",)
+            production_engine.dialect.name = "postgresql"
+            with patch.dict(
+                os.environ,
+                {
+                    "INVOICE_DATABASE_URL": "sqlite:////tmp/invoices.db",
+                    "INVOICE_STORAGE_BACKEND": "local",
+                    "INVOICE_DOCUMENT_STORAGE_PATH": "/tmp/invoice-documents",
+                },
+            ):
+                with self.assertRaisesRegex(RuntimeError, "local SQLite"):
+                    main_module.validate_production_configuration()
+
+                production_engine.dialect.name = "sqlite"
+                with patch.dict(os.environ, {"INVOICE_STORAGE_BACKEND": "neon"}):
+                    with self.assertRaisesRegex(RuntimeError, "INVOICE_STORAGE_BACKEND=local"):
+                        main_module.validate_production_configuration()
+
+                with patch.object(
+                    main_module,
+                    "get_document_storage",
+                    side_effect=DocumentStorageError("local storage unavailable"),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "configuration is incomplete"):
+                        main_module.validate_production_configuration()
+
+                with patch.object(main_module, "get_document_storage", return_value=object()):
+                    with self.assertRaisesRegex(RuntimeError, "local invoice document storage"):
+                        main_module.validate_production_configuration()
+
+                with patch.object(
+                    main_module,
+                    "get_document_storage",
+                    return_value=LocalDocumentStorage("/tmp/invoice-documents"),
+                ):
+                    main_module.validate_production_configuration()
+
+                with patch.object(main_module, "OLLAMA_BASE_URL", "https://api.example/ollama"):
+                    with self.assertRaisesRegex(RuntimeError, "local Ollama"):
+                        main_module.validate_production_configuration()
+
+    def test_schema_verification_does_not_initialize_an_empty_sqlite_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            empty_database = Path(directory) / "empty.db"
+            empty_database.touch()
+            test_engine = create_engine(f"sqlite:///{empty_database}")
+            try:
+                with self.assertRaisesRegex(RuntimeError, "schema is not initialized"):
+                    main_module.verify_schema(test_engine)
+                self.assertEqual(inspect(test_engine).get_table_names(), [])
+            finally:
+                test_engine.dispose()
+
+            missing_database = Path(directory) / "missing.db"
+            missing_engine = create_engine(f"sqlite:///{missing_database}")
+            try:
+                with self.assertRaisesRegex(RuntimeError, "does not exist"):
+                    main_module.verify_schema(missing_engine)
+                self.assertFalse(missing_database.exists())
+            finally:
+                missing_engine.dispose()
+
+    def test_invoice_apis_work_without_authentication(self):
+        self.assertEqual(self.client.get("/api/invoices").status_code, 200)
+        created = self.client.post(
+            "/api/invoices",
+            json=valid_invoice(invoice_number="INV-NO-AUTH-001"),
+        )
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertNotIn("set-cookie", created.headers)
+
+        invoice_id = created.json()["id"]
+        viewed = self.client.get(f"/api/invoices/{invoice_id}")
+        self.assertEqual(viewed.status_code, 200, viewed.text)
+        updated = self.client.put(
+            f"/api/invoices/{invoice_id}",
+            json={"vendor_name": "Updated without login"},
+        )
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.assertEqual(updated.json()["vendor_name"], "Updated without login")
+        self.assertEqual(self.client.get(f"/api/invoices/{invoice_id}/audit").status_code, 200)
+
+        deleted = self.client.delete(f"/api/invoices/{invoice_id}")
+        self.assertEqual(deleted.status_code, 204, deleted.text)
+        self.assertEqual(self.client.get(f"/api/invoices/{invoice_id}").status_code, 404)
+        for path, method in (
+            ("/api/auth/login", self.client.post),
+            ("/api/auth/session", self.client.get),
+            ("/api/auth/logout", self.client.post),
+        ):
+            self.assertEqual(method(path).status_code, 404)
+
+    def test_document_download_does_not_require_authentication(self):
+        created = self.client.post("/api/invoices", json=valid_invoice()).json()
+
+        with SessionLocal() as session:
+            record = session.get(InvoiceRecord, created["id"])
+            record.document_storage_backend = "neon"
+            record.document_storage_key = "invoices/private-key"
+            record.document_content_type = "application/pdf"
+            session.commit()
+
+        class FakeNeonStorage:
+            backend_name = "neon"
+
+            def __init__(self):
+                self.signed_keys = []
+
+            def create_download_url(self, key, expires_in):
+                self.signed_keys.append((key, expires_in))
+                return "https://storage.example.invalid/signed"
+
+        storage = FakeNeonStorage()
+        with patch("main.get_document_storage", return_value=storage):
+            downloaded = self.client.get(
+                f"/api/invoices/{created['id']}/document",
+                follow_redirects=False,
+            )
+            self.assertEqual(downloaded.status_code, 302)
+            self.assertEqual(storage.signed_keys, [("invoices/private-key", 60)])
+            self.assertEqual(self.client.get("/api/invoices/99999/document").status_code, 404)
 
     def test_create_update_search_filter_and_pagination(self):
         self.assertEqual(self.client.get("/health").status_code, 200)
@@ -148,6 +286,117 @@ class InvoicePersistenceApiTests(unittest.TestCase):
         self.assertEqual(len(first_page["items"]), 1)
         self.assertEqual(len(second_page["items"]), 1)
         self.assertNotEqual(first_page["items"][0]["id"], second_page["items"][0]["id"])
+
+    def test_create_invoice_with_document_persists_file_and_metadata(self):
+        image_bytes = make_image_bytes("PNG")
+        response = self.client.post(
+            "/api/invoices/with-document",
+            data={"invoice_json": json.dumps(valid_invoice())},
+            files={"file": ("invoice.png", image_bytes, "image/png")},
+            headers={"Idempotency-Key": "document-create-001"},
+        )
+
+        self.assertEqual(response.status_code, 201, response.text)
+        data = response.json()
+        self.assertTrue(data["document_available"])
+        self.assertEqual(data["document_content_type"], "image/png")
+        self.assertEqual(data["document_size_bytes"], len(image_bytes))
+        self.assertNotIn("document_storage_key", data)
+        self.assertEqual(data["source_filename"], "invoice.png")
+
+        with SessionLocal() as session:
+            record = session.get(InvoiceRecord, data["id"])
+            self.assertEqual(record.document_storage_backend, "local")
+            stored_path = _DOCUMENT_STORAGE_DIRECTORY / record.document_storage_key
+            self.assertEqual(stored_path.read_bytes(), image_bytes)
+
+        downloaded = self.client.get(f"/api/invoices/{data['id']}/document")
+        self.assertEqual(downloaded.status_code, 200)
+        self.assertEqual(downloaded.content, image_bytes)
+        self.assertEqual(downloaded.headers["cache-control"], "no-store")
+
+        retry = self.client.post(
+            "/api/invoices/with-document",
+            data={"invoice_json": json.dumps(valid_invoice())},
+            files={"file": ("invoice.png", image_bytes, "image/png")},
+            headers={"Idempotency-Key": "document-create-001"},
+        )
+        self.assertEqual(retry.status_code, 201, retry.text)
+        self.assertEqual(retry.json()["id"], data["id"])
+        self.assertEqual(
+            sum(path.is_file() for path in _DOCUMENT_STORAGE_DIRECTORY.rglob("*")),
+            1,
+        )
+
+    def test_document_storage_failure_does_not_save_invoice(self):
+        class FailingStorage:
+            backend_name = "local"
+
+            def __init__(self):
+                self.deleted = []
+
+            def put_file(self, key, file_path, content_type):
+                raise DocumentStorageError("storage unavailable")
+
+            def delete(self, key):
+                self.deleted.append(key)
+
+            def create_download_url(self, key, expires_in):
+                raise AssertionError("Download URL should not be requested.")
+
+        storage = FailingStorage()
+        with patch("main.get_document_storage", return_value=storage):
+            response = self.client.post(
+                "/api/invoices/with-document",
+                data={"invoice_json": json.dumps(valid_invoice())},
+                files={"file": ("invoice.png", make_image_bytes("PNG"), "image/png")},
+            )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(len(storage.deleted), 1)
+        with SessionLocal() as session:
+            self.assertEqual(session.query(InvoiceRecord).count(), 0)
+
+    def test_database_failure_cleans_uploaded_document(self):
+        before = {
+            path
+            for path in _DOCUMENT_STORAGE_DIRECTORY.rglob("*")
+            if path.is_file()
+        }
+        with patch(
+            "main.create_invoice_record_and_events",
+            side_effect=SQLAlchemyError("synthetic database failure"),
+        ):
+            response = self.client.post(
+                "/api/invoices/with-document",
+                data={"invoice_json": json.dumps(valid_invoice())},
+                files={"file": ("invoice.png", make_image_bytes("PNG"), "image/png")},
+            )
+
+        self.assertEqual(response.status_code, 500)
+        after = {
+            path
+            for path in _DOCUMENT_STORAGE_DIRECTORY.rglob("*")
+            if path.is_file()
+        }
+        self.assertEqual(after, before)
+        with SessionLocal() as session:
+            self.assertEqual(session.query(InvoiceRecord).count(), 0)
+
+    def test_financial_integrity_data_is_saved_and_returned(self):
+        invoice = valid_invoice(
+            discount=50,
+            freight=20,
+            additional_charges=10,
+            line_items=[{"description": "Service", "quantity": 1, "unit_price": 1000, "amount": 1000}],
+        )
+        response = self.client.post("/api/invoices", json=invoice)
+        self.assertEqual(response.status_code, 201)
+        data = response.json()
+        self.assertEqual(data["financial_integrity"]["status"], "FAIL")
+        self.assertEqual(data["line_items"], invoice["line_items"])
+        loaded = self.client.get(f"/api/invoices/{data['id']}").json()
+        self.assertEqual(loaded["financial_integrity"], data["financial_integrity"])
 
     def test_archive_reviewed_invoice_hides_it_but_preserves_audit(self):
         created = self.client.post("/api/invoices", json=valid_invoice()).json()
@@ -917,7 +1166,9 @@ class InvoicePersistenceApiTests(unittest.TestCase):
             ).one()
             self.assertEqual(migrated, ("INV-OLD-007", "northwind supplies", "33ABCDE1234F1Z5", "no_duplicate"))
             self.assertEqual(connection.exec_driver_sql("SELECT COUNT(*) FROM invoices").scalar_one(), 1)
-            self.assertEqual(connection.exec_driver_sql("SELECT COUNT(*) FROM schema_migrations").scalar_one(), 3)
+            self.assertEqual(connection.exec_driver_sql("SELECT COUNT(*) FROM schema_migrations").scalar_one(), 7)
+            self.assertIn("financial_integrity", columns)
+            self.assertIn("document_storage_key", columns)
         unique_indexes = [
             index for index in inspect(legacy_engine).get_indexes("invoices")
             if index.get("unique")

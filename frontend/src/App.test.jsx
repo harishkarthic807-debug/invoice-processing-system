@@ -31,7 +31,19 @@ function uploadResponse() {
       filename: "invoice.pdf",
       extracted_text: [{ text: "Invoice OCR", confidence: 0.99 }],
       structured_invoice: extractedInvoice,
-      validation: { is_valid: true, issues: [] },
+      validation: {
+        is_valid: true,
+        issues: [],
+        financial_integrity: {
+          status: "WARNING", passed: 1, warnings: 1, failed: 1, tolerance: 1,
+          checks: [
+            { check_name: "Matching total", status: "PASS", explanation: "Amounts match." },
+            { check_name: "Taxable basis", status: "WARNING", explanation: "Confirm the discount basis." },
+            { check_name: "Invoice total", status: "FAIL", explanation: "Actual amount differs." },
+            { check_name: "Tax rate", status: "NOT_CHECKED", explanation: "Rate meaning is missing." },
+          ],
+        },
+      },
       duplicate_check: { classification: "no_duplicate", matches: [], message: "No match" },
       document_analysis: {
         page_count: 2,
@@ -54,9 +66,9 @@ function uploadResponse() {
   };
 }
 
-function openWorkspace() {
+async function openWorkspace() {
   render(<App />);
-  const navigation = screen.getByRole("navigation", { name: "Primary navigation" });
+  const navigation = await screen.findByRole("navigation", { name: "Primary navigation" });
   fireEvent.click(within(navigation).getByRole("button", { name: "Workspace" }));
 }
 
@@ -85,8 +97,17 @@ describe("invoice upload workflow", () => {
     vi.restoreAllMocks();
   });
 
-  it("shows PDF file information before processing", () => {
-    openWorkspace();
+  it("opens the dashboard directly without restoring a session", async () => {
+    render(<App />);
+    expect(await screen.findByRole("navigation", { name: "Primary navigation" })).toBeTruthy();
+    await waitFor(() => expect(mockApi.get).toHaveBeenCalled());
+    expect(mockApi.get.mock.calls.some(([url]) => url.includes("/api/auth/"))).toBe(false);
+    expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
+  });
+
+  it("shows PDF file information before processing", async () => {
+    await openWorkspace();
     selectFile(new File(["pdf"], "invoice.pdf", { type: "application/pdf" }));
 
     expect(screen.getByText("invoice.pdf")).toBeTruthy();
@@ -94,15 +115,15 @@ describe("invoice upload workflow", () => {
     expect(screen.getByLabelText("PDF file information")).toBeTruthy();
   });
 
-  it("rejects unsupported files with a useful message", () => {
-    openWorkspace();
+  it("rejects unsupported files with a useful message", async () => {
+    await openWorkspace();
     selectFile(new File(["text"], "notes.txt", { type: "text/plain" }));
 
     expect(screen.getByRole("alert").textContent).toContain("Choose a PDF, PNG, JPG, or JPEG invoice");
   });
 
   it("keeps loading during upload, prevents a duplicate request, and opens invoice review", async () => {
-    openWorkspace();
+    await openWorkspace();
     selectFile(new File(["pdf"], "invoice.pdf", { type: "application/pdf" }));
 
     let finishUpload;
@@ -118,6 +139,12 @@ describe("invoice upload workflow", () => {
     finishUpload(uploadResponse());
     expect(await screen.findByRole("heading", { name: "Invoice details" })).toBeTruthy();
     expect(screen.getByLabelText(/Invoice number/).value).toBe("INV-UI-001");
+    const integrity = screen.getByRole("region", { name: "Financial Integrity Checks" });
+    expect(integrity.querySelector(".integrity-status").className).toContain("integrity-warning");
+    expect(integrity.querySelector(".integrity-check.integrity-pass")).toBeTruthy();
+    expect(integrity.querySelector(".integrity-check.integrity-warning")).toBeTruthy();
+    expect(integrity.querySelector(".integrity-check.integrity-fail")).toBeTruthy();
+    expect(integrity.querySelector(".integrity-check.integrity-not_checked")).toBeTruthy();
     expect(screen.getByRole("region", { name: "Document analysis" })).toBeTruthy();
     expect(screen.getByText(/Page 2: E-way bill/)).toBeTruthy();
     expect(screen.getByText(/total amount: 1180 \(page 1\); 1280 \(page 3\)/i)).toBeTruthy();
@@ -125,8 +152,45 @@ describe("invoice upload workflow", () => {
     await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
   });
 
+  it("saves the original document with the reviewed invoice", async () => {
+    await openWorkspace();
+    const file = new File(["sample-pdf"], "invoice.pdf", { type: "application/pdf" });
+    selectFile(file);
+    mockApi.post.mockImplementation((url) => {
+      if (url.endsWith("/api/invoice/upload")) return Promise.resolve(uploadResponse());
+      return Promise.resolve({ data: {
+        ...extractedInvoice,
+        id: 93,
+        source_filename: "invoice.pdf",
+        document_available: true,
+        document_content_type: "application/pdf",
+        document_size_bytes: file.size,
+        validation_status: "valid",
+        validation_issues: [],
+        submission_status: "not_submitted",
+        duplicate_status: "no_duplicate",
+        duplicate_matches: [],
+        created_at: "2026-11-27T10:00:00Z",
+        updated_at: "2026-11-27T10:00:00Z",
+      } });
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Upload and process/ }));
+    await screen.findByRole("heading", { name: "Invoice details" });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    expect(await screen.findByText("Invoice saved to history and validated.")).toBeTruthy();
+    const [url, formData, config] = mockApi.post.mock.calls.find(([requestUrl]) => (
+      requestUrl.endsWith("/api/invoices/with-document")
+    ));
+    expect(url).toBe("/api/invoices/with-document");
+    expect(formData.get("file")).toBe(file);
+    expect(JSON.parse(formData.get("invoice_json")).source_filename).toBe("invoice.pdf");
+    expect(config.headers["Idempotency-Key"]).toMatch(/^draft-/);
+  });
+
   it("ends loading and displays the backend error when processing fails", async () => {
-    openWorkspace();
+    await openWorkspace();
     selectFile(new File(["pdf"], "invoice.pdf", { type: "application/pdf" }));
     mockApi.post.mockRejectedValue({ response: { data: { detail: "OCR could not read PDF page 2." } } });
 
@@ -139,7 +203,7 @@ describe("invoice upload workflow", () => {
 
   it("opens the review, duplicate, and audit views", async () => {
     render(<App />);
-    const navigation = screen.getByRole("navigation", { name: "Primary navigation" });
+    const navigation = await screen.findByRole("navigation", { name: "Primary navigation" });
     const tabs = within(navigation).getAllByRole("button");
     expect(tabs.map((tab) => tab.textContent.trim())).toEqual([
       "Workspace", "Review Studio", "Invoice History", "Duplicate Intelligence", "Audit Trail",
@@ -216,7 +280,7 @@ describe("invoice upload workflow", () => {
   });
 
   it("requires saved invoices with document warnings to be acknowledged before finance submission", async () => {
-    openWorkspace();
+    await openWorkspace();
     selectFile(new File(["pdf"], "invoice.pdf", { type: "application/pdf" }));
     mockApi.post.mockImplementation((url) => {
       if (url.endsWith("/api/invoice/upload")) return Promise.resolve(uploadResponse());
@@ -288,7 +352,7 @@ describe("invoice upload workflow", () => {
     vi.spyOn(window, "confirm").mockReturnValue(true);
 
     render(<App />);
-    const navigation = screen.getByRole("navigation", { name: "Primary navigation" });
+    const navigation = await screen.findByRole("navigation", { name: "Primary navigation" });
     fireEvent.click(within(navigation).getByRole("button", { name: "Invoice History" }));
     expect(await screen.findByRole("row", { name: /INV-UI-001/ })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Archive INV-UI-001" }));
@@ -322,7 +386,7 @@ describe("invoice upload workflow", () => {
     vi.spyOn(window, "confirm").mockReturnValue(false);
 
     render(<App />);
-    fireEvent.click(within(screen.getByRole("navigation", { name: "Primary navigation" })).getByRole("button", { name: "Invoice History" }));
+    fireEvent.click(within(await screen.findByRole("navigation", { name: "Primary navigation" })).getByRole("button", { name: "Invoice History" }));
     expect(await screen.findByRole("row", { name: /INV-UI-001/ })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Archive INV-UI-001" }));
 
@@ -354,7 +418,7 @@ describe("invoice upload workflow", () => {
     vi.spyOn(window, "confirm").mockReturnValue(true);
 
     render(<App />);
-    fireEvent.click(within(screen.getByRole("navigation", { name: "Primary navigation" })).getByRole("button", { name: "Invoice History" }));
+    fireEvent.click(within(await screen.findByRole("navigation", { name: "Primary navigation" })).getByRole("button", { name: "Invoice History" }));
     expect(await screen.findByRole("row", { name: /INV-UI-001/ })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Archive INV-UI-001" }));
 
@@ -387,7 +451,7 @@ describe("invoice upload workflow", () => {
     }));
 
     render(<App />);
-    fireEvent.click(within(screen.getByRole("navigation", { name: "Primary navigation" })).getByRole("button", { name: "Audit Trail" }));
+    fireEvent.click(within(await screen.findByRole("navigation", { name: "Primary navigation" })).getByRole("button", { name: "Audit Trail" }));
 
     const selector = await screen.findByLabelText("Select invoice");
     await waitFor(() => expect(within(selector).getByRole("option", { name: /INV-UI-001.*Archived/ })).toBeTruthy());

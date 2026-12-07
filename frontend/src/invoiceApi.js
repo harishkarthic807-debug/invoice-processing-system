@@ -1,7 +1,30 @@
 import axios from "axios";
 
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
+function normalizeApiBaseUrl(url) {
+  const trimmedUrl = url?.trim();
+  if (!trimmedUrl) return "";
+  return trimmedUrl.replace(/\/+$/, "").replace(/\/api$/i, "");
+}
+
+export function resolveApiBaseUrl(configuredUrl, isProduction, sameOriginUrl = "") {
+  const baseUrl = normalizeApiBaseUrl(configuredUrl);
+  if (isProduction) {
+    if (!baseUrl) {
+      throw new Error("VITE_API_BASE_URL must be set for production builds.");
+    }
+    return baseUrl;
+  }
+  return normalizeApiBaseUrl(sameOriginUrl);
+}
+
+export const API_BASE_URL = resolveApiBaseUrl(
+  import.meta.env.VITE_API_BASE_URL,
+  import.meta.env.PROD,
+  typeof window === "undefined" ? "" : window.location.origin,
+);
 export const MAX_UPLOAD_SIZE_BYTES = 20 * 1024 * 1024;
+
+const api = axios.create({ baseURL: API_BASE_URL });
 
 export function getInvoiceFileType(filename) {
   const extension = String(filename || "").split(".").pop()?.toLowerCase();
@@ -41,10 +64,17 @@ export function mapInvoiceFields(invoice) {
     vendorGstin: invoice.vendor_gstin ?? "",
     customerName: invoice.customer_name ?? "",
     subtotal: invoice.subtotal == null ? "" : String(invoice.subtotal),
+    taxableAmount: invoice.taxable_amount == null ? "" : String(invoice.taxable_amount),
     cgst: invoice.cgst == null ? "" : String(invoice.cgst),
     sgst: invoice.sgst == null ? "" : String(invoice.sgst),
     igst: invoice.igst == null ? "" : String(invoice.igst),
     totalAmount: invoice.total_amount == null ? "" : String(invoice.total_amount),
+    discount: invoice.discount == null ? "" : String(invoice.discount),
+    additionalCharges: invoice.additional_charges == null ? "" : String(invoice.additional_charges),
+    freight: invoice.freight == null ? "" : String(invoice.freight),
+    taxRate: invoice.tax_rate == null ? "" : String(invoice.tax_rate),
+    taxRateType: invoice.tax_rate_type || "",
+    lineItems: invoice.line_items || [],
   };
 }
 
@@ -59,6 +89,9 @@ export function normalizeApiRecord(invoice, options = {}) {
     id: invoice.id,
     localKey: options.localKey || `db-${invoice.id}`,
     sourceFilename,
+    documentAvailable: Boolean(invoice.document_available),
+    documentContentType: invoice.document_content_type || null,
+    documentSizeBytes: invoice.document_size_bytes ?? null,
     fileName: sourceFilename || `Invoice ${invoice.invoice_number || invoice.id}`,
     fileType: getInvoiceFileType(sourceFilename),
     uploadedAt: invoice.created_at,
@@ -72,6 +105,7 @@ export function normalizeApiRecord(invoice, options = {}) {
     savedInvoice: isValid ? { ...values } : null,
     validationStatus: invoice.validation_status,
     validationIssues,
+    financialIntegrity: invoice.financial_integrity || options.invoiceResponse?.validation?.financial_integrity || null,
     archivedAt: invoice.archived_at || null,
     submissionStatus: invoice.submission_status,
     submissionId: invoice.submission_id,
@@ -106,25 +140,47 @@ export function toInvoiceRecordPayload(values, sourceFilename) {
     vendor_gstin: values.vendorGstin.trim() || null,
     customer_name: values.customerName.trim() || null,
     subtotal: optionalAmount(values.subtotal),
+    taxable_amount: optionalAmount(values.taxableAmount),
     cgst: optionalAmount(values.cgst),
     sgst: optionalAmount(values.sgst),
     igst: optionalAmount(values.igst),
     total_amount: optionalAmount(values.totalAmount),
+    discount: optionalAmount(values.discount),
+    additional_charges: optionalAmount(values.additionalCharges),
+    freight: optionalAmount(values.freight),
+    tax_rate: optionalAmount(values.taxRate),
+    tax_rate_type: values.taxRateType || null,
+    line_items: values.lineItems || [],
   };
 }
 
+export function toInvoiceDocumentFormData(invoicePayload, file) {
+  const formData = new FormData();
+  formData.append("invoice_json", JSON.stringify(invoicePayload));
+  formData.append("file", file);
+  return formData;
+}
+
 export function toFinancePayload(values) {
+  const optionalAmount = (value) => String(value ?? "").trim() === "" ? null : Number(value);
   return {
     invoice_number: values.invoiceNumber.trim(),
     invoice_date: values.invoiceDate,
     vendor_name: values.vendorName.trim(),
     vendor_gstin: values.vendorGstin.trim() || null,
     customer_name: values.customerName.trim(),
-    subtotal: Number(values.subtotal),
-    cgst: Number(values.cgst),
-    sgst: Number(values.sgst),
+    subtotal: optionalAmount(values.subtotal),
+    cgst: optionalAmount(values.cgst),
+    sgst: optionalAmount(values.sgst),
     igst: String(values.igst).trim() === "" ? null : Number(values.igst),
     total_amount: Number(values.totalAmount),
+    taxable_amount: optionalAmount(values.taxableAmount),
+    discount: optionalAmount(values.discount),
+    additional_charges: optionalAmount(values.additionalCharges),
+    freight: optionalAmount(values.freight),
+    tax_rate: optionalAmount(values.taxRate),
+    tax_rate_type: values.taxRateType || null,
+    line_items: values.lineItems || [],
   };
 }
 
@@ -143,4 +199,4 @@ export function getApiErrorMessage(error) {
   return error.message || "The request failed. Please try again.";
 }
 
-export const invoiceApi = axios;
+export const invoiceApi = api;

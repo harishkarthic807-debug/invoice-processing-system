@@ -2,7 +2,8 @@
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from invoice_validation import validate_financial_integrity
 
 
 class InvoiceData(BaseModel):
@@ -16,11 +17,18 @@ class InvoiceData(BaseModel):
     customer_name: Optional[str] = None
 
     subtotal: Optional[float] = None
+    taxable_amount: Optional[float] = None
     cgst: Optional[float] = None
     sgst: Optional[float] = None
     igst: Optional[float] = None
 
     total_amount: Optional[float] = None
+    discount: Optional[float] = None
+    additional_charges: Optional[float] = None
+    freight: Optional[float] = None
+    tax_rate: Optional[float] = None
+    tax_rate_type: Optional[Literal["combined", "individual"]] = None
+    line_items: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class FinanceSubmissionRequest(BaseModel):
@@ -31,11 +39,18 @@ class FinanceSubmissionRequest(BaseModel):
     vendor_name: str
     vendor_gstin: Optional[str] = None
     customer_name: str
-    subtotal: float
-    cgst: float
-    sgst: float
+    subtotal: Optional[float] = None
+    cgst: Optional[float] = None
+    sgst: Optional[float] = None
     igst: Optional[float] = None
     total_amount: float
+    taxable_amount: Optional[float] = None
+    discount: Optional[float] = None
+    additional_charges: Optional[float] = None
+    freight: Optional[float] = None
+    tax_rate: Optional[float] = None
+    tax_rate_type: Optional[Literal["combined", "individual"]] = None
+    line_items: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class FinanceSubmissionResponse(BaseModel):
@@ -88,8 +103,12 @@ class InvoiceRecordResponse(InvoiceData):
 
     id: int
     source_filename: Optional[str] = None
+    document_available: bool = False
+    document_content_type: Optional[str] = None
+    document_size_bytes: Optional[int] = None
     validation_status: Literal["valid", "needs_review"]
     validation_issues: list[str] = Field(default_factory=list)
+    financial_integrity: dict[str, Any] = Field(default_factory=dict)
     submission_status: Literal["not_submitted", "submitted"]
     submission_id: Optional[str] = None
     submission_message: Optional[str] = None
@@ -103,6 +122,16 @@ class InvoiceRecordResponse(InvoiceData):
     created_at: datetime
     archived_at: Optional[datetime] = None
     updated_at: datetime
+
+    @model_validator(mode="after")
+    def provide_financial_integrity(self):
+        if not self.financial_integrity:
+            invoice_data = {
+                field: getattr(self, field)
+                for field in InvoiceData.model_fields
+            }
+            self.financial_integrity = validate_financial_integrity(invoice_data)
+        return self
 
 
 class InvoiceListResponse(BaseModel):

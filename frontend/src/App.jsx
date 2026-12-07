@@ -9,6 +9,7 @@ import {
   mapInvoiceFields,
   normalizeApiRecord,
   toFinancePayload,
+  toInvoiceDocumentFormData,
   toInvoiceRecordPayload,
 } from "./invoiceApi";
 
@@ -18,10 +19,16 @@ const invoiceFields = [
   { name: "vendorName", label: "Vendor name", type: "text", required: true },
   { name: "vendorGstin", label: "Vendor GSTIN", type: "text" },
   { name: "customerName", label: "Customer name", type: "text", required: true },
-  { name: "subtotal", label: "Subtotal", type: "number", required: true },
-  { name: "cgst", label: "CGST", type: "number", required: true },
-  { name: "sgst", label: "SGST", type: "number", required: true },
+  { name: "subtotal", label: "Subtotal", type: "number" },
+  { name: "taxableAmount", label: "Taxable amount (optional)", type: "number" },
+  { name: "cgst", label: "CGST", type: "number" },
+  { name: "sgst", label: "SGST", type: "number" },
   { name: "igst", label: "IGST (optional)", type: "number" },
+  { name: "taxRate", label: "GST rate % (optional)", type: "number" },
+  { name: "taxRateType", label: "GST rate meaning (optional)", type: "select", options: [{ value: "", label: "Not specified" }, { value: "combined", label: "Combined GST rate" }, { value: "individual", label: "Individual component rate" }] },
+  { name: "discount", label: "Discount (optional)", type: "number" },
+  { name: "additionalCharges", label: "Additional charges (optional)", type: "number" },
+  { name: "freight", label: "Freight / shipping (optional)", type: "number" },
   { name: "totalAmount", label: "Total amount", type: "number", required: true },
 ];
 
@@ -36,6 +43,12 @@ const sourceFieldByInput = {
   sgst: "sgst",
   igst: "igst",
   totalAmount: "total_amount",
+  taxableAmount: "taxable_amount",
+  taxRate: "tax_rate",
+  taxRateType: "tax_rate_type",
+  discount: "discount",
+  additionalCharges: "additional_charges",
+  freight: "freight",
 };
 
 function getFieldReviewState(fieldName, value, analysis) {
@@ -65,7 +78,7 @@ const pageTitles = {
   audit: "Audit Trail",
 };
 
-const numericFields = ["subtotal", "cgst", "sgst", "totalAmount"];
+const numericFields = ["subtotal", "cgst", "sgst", "totalAmount", "taxableAmount", "taxRate", "discount", "additionalCharges", "freight"];
 const gstinPattern = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
 
 function isValidIsoDate(value) {
@@ -82,6 +95,9 @@ function validateInvoice(values) {
       errors.push(`${field.label} is required.`);
     }
   }
+  if (String(values.subtotal ?? "").trim() === "" && String(values.taxableAmount ?? "").trim() === "") {
+    errors.push("Subtotal or taxable amount is required.");
+  }
 
   if (String(values.invoiceDate).trim() && !isValidIsoDate(values.invoiceDate)) {
     errors.push("Invoice date must be a valid date in YYYY-MM-DD format.");
@@ -96,7 +112,6 @@ function validateInvoice(values) {
   for (const field of [...numericFields, "igst"]) {
     const rawValue = String(values[field] ?? "").trim();
     if (!rawValue && field === "igst") {
-      amounts.igst = 0;
       continue;
     }
     if (!rawValue) continue;
@@ -109,16 +124,6 @@ function validateInvoice(values) {
       errors.push(`${label} cannot be negative.`);
     } else {
       amounts[field] = amount;
-    }
-  }
-
-  const allAmountsValid = [...numericFields, "igst"].every(
-    (field) => amounts[field] !== undefined,
-  );
-  if (allAmountsValid) {
-    const expectedTotal = amounts.subtotal + amounts.cgst + amounts.sgst + amounts.igst;
-    if (Math.abs(expectedTotal - amounts.totalAmount) > 0.01) {
-      errors.push("Total amount must equal subtotal plus CGST, SGST, and IGST.");
     }
   }
 
@@ -202,8 +207,13 @@ function fieldErrorFor(fieldName, errors) {
     sgst: ["SGST"],
     igst: ["IGST"],
     totalAmount: ["Total amount", "Invoice total"],
+    taxableAmount: ["Taxable amount"],
+    taxRate: ["GST rate"],
+    discount: ["Discount"],
+    additionalCharges: ["Additional charges"],
+    freight: ["Freight"],
   };
-  return errors.find((error) => matchers[fieldName].some((label) => error.startsWith(label))) || "";
+  return errors.find((error) => (matchers[fieldName] || []).some((label) => error.startsWith(label))) || "";
 }
 
 function Icon({ name, size = 18 }) {
@@ -319,6 +329,10 @@ function InvoiceTable({ records, onOpen, onArchive, archivingInvoiceId, actionLa
 }
 
 function App() {
+  return <InvoiceWorkspace />;
+}
+
+function InvoiceWorkspace() {
   const [page, setPage] = useState("workspace");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [records, setRecords] = useState([]);
@@ -377,7 +391,7 @@ function App() {
     setArchivingInvoiceId(record.id);
     setArchiveFeedback(null);
     try {
-      await axios.delete(`${API_BASE_URL}/api/invoices/${record.id}`);
+      await axios.delete(`/api/invoices/${record.id}`);
       setRecords((current) => current.filter((item) => item.id !== record.id));
       setRecentRecords((current) => current.filter((item) => item.id !== record.id));
       if (activeRecord?.id === record.id) {
@@ -409,8 +423,8 @@ function App() {
     let cancelled = false;
 
     Promise.all([
-      axios.get(`${API_BASE_URL}/api/invoices/stats`),
-      axios.get(`${API_BASE_URL}/api/invoices`, { params: { limit: 5, offset: 0 } }),
+      axios.get("/api/invoices/stats"),
+      axios.get("/api/invoices", { params: { limit: 5, offset: 0 } }),
     ]).then(([statsResponse, invoicesResponse]) => {
       if (cancelled) return;
       setDashboardStats(statsResponse.data);
@@ -488,7 +502,7 @@ function App() {
     formData.append("file", file);
 
     try {
-      const response = await axios.post(`${API_BASE_URL}/api/invoice/upload`, formData, { timeout: 300000 });
+      const response = await axios.post("/api/invoice/upload", formData, { timeout: 300000 });
       const structured = response.data?.structured_invoice;
       if (!structured) throw new Error("The server did not return structured invoice data.");
 
@@ -497,6 +511,7 @@ function App() {
       const record = {
         id: null,
         localKey: `draft-${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`}`,
+        sourceFile: file,
         sourceFilename: response.data.filename || file.name,
         fileName: response.data.filename || file.name,
         fileType: getInvoiceFileType(response.data.filename || file.name),
@@ -565,10 +580,16 @@ function App() {
 
     try {
       const response = activeRecord.id
-        ? await axios.put(`${API_BASE_URL}/api/invoices/${activeRecord.id}`, payload)
-        : await axios.post(`${API_BASE_URL}/api/invoices`, payload, {
-          headers: { "Idempotency-Key": activeRecord.localKey },
-        });
+        ? await axios.put(`/api/invoices/${activeRecord.id}`, payload)
+        : activeRecord.sourceFile
+          ? await axios.post(
+            "/api/invoices/with-document",
+            toInvoiceDocumentFormData(payload, activeRecord.sourceFile),
+            { headers: { "Idempotency-Key": activeRecord.localKey } },
+          )
+          : await axios.post("/api/invoices", payload, {
+            headers: { "Idempotency-Key": activeRecord.localKey },
+          });
       const persisted = normalizeApiRecord(response.data, {
         localKey,
         previewUrl: activeRecord.previewUrl,
@@ -579,6 +600,7 @@ function App() {
       const readyToSubmit = errors.length === 0 && persisted.validationStatus === "valid";
       updateRecord(localKey, {
         ...persisted,
+        sourceFile: null,
         savedInvoice: readyToSubmit ? { ...persisted.editedInvoice } : null,
         saveMessage: readyToSubmit
           ? "Invoice saved to history and validated."
@@ -615,7 +637,7 @@ function App() {
 
     try {
       const response = await axios.post(
-        `${API_BASE_URL}/api/invoice/submit`,
+        "/api/invoice/submit",
         toFinancePayload(activeRecord.savedInvoice),
         { headers: { "X-Invoice-ID": activeRecord.id } },
       );
@@ -636,7 +658,7 @@ function App() {
       setAuditReloadKey((current) => current + 1);
       if (error.response?.status === 409 && activeRecord.id) {
         try {
-          const refreshed = await axios.get(`${API_BASE_URL}/api/invoices/${activeRecord.id}`);
+          const refreshed = await axios.get(`/api/invoices/${activeRecord.id}`);
           updateRecord(localKey, {
             ...normalizeApiRecord(refreshed.data, {
               localKey,
@@ -664,7 +686,7 @@ function App() {
     setDuplicateReviewError("");
     try {
       const response = await axios.post(
-        `${API_BASE_URL}/api/invoices/${activeRecord.id}/duplicate-review`,
+        `/api/invoices/${activeRecord.id}/duplicate-review`,
         { decision: "not_duplicate", reason },
       );
       updateRecord(localKey, normalizeApiRecord(response.data, {
@@ -681,7 +703,7 @@ function App() {
       if (error.response?.status === 409) {
         refreshHistory();
         try {
-          const refreshed = await axios.get(`${API_BASE_URL}/api/invoices/${activeRecord.id}`);
+          const refreshed = await axios.get(`/api/invoices/${activeRecord.id}`);
           updateRecord(localKey, {
             ...normalizeApiRecord(refreshed.data, {
               localKey,
@@ -705,7 +727,7 @@ function App() {
     if (!analysis) return;
     setDocumentReviewing(true);
     setDocumentReviewError("");
-    axios.post(`${API_BASE_URL}/api/invoices/${activeRecord.id}/document-review`, {
+    axios.post(`/api/invoices/${activeRecord.id}/document-review`, {
       page_count: analysis.page_count,
       pages_reviewed: (analysis.pages || []).map((page) => page.page_number),
       warning_count: (analysis.warnings || []).length,
@@ -768,14 +790,16 @@ function App() {
             </button>
           ))}
         </nav>
-
       </aside>
 
       <div className="main-shell">
         <header className="topbar">
           <button className="mobile-menu-button" onClick={() => setMobileNavOpen(true)} aria-label="Open navigation"><Icon name="menu" /></button>
           <div className="breadcrumbs"><span>Workspace</span><span className="breadcrumb-separator">/</span><strong>{pageTitle}</strong></div>
-          <div className="topbar-right"><span className={`session-indicator ${databaseAvailable === false ? "storage-offline" : ""}`}><span />{databaseAvailable === null ? "Connecting to storage" : databaseAvailable ? "SQLite storage" : "Storage unavailable"}</span><button className="topbar-quick-action" onClick={() => navigate("workspace")}><Icon name="upload" size={15} />New document</button></div>
+          <div className="topbar-right">
+            <span className={`database-indicator ${databaseAvailable === false ? "storage-offline" : ""}`}><span />{databaseAvailable === null ? "Connecting to storage" : databaseAvailable ? "Database storage" : "Storage unavailable"}</span>
+            <button className="topbar-quick-action" onClick={() => navigate("workspace")}><Icon name="upload" size={15} />New document</button>
+          </div>
         </header>
 
         <main className="main-content">
@@ -1004,7 +1028,21 @@ function DocumentPreview({ record, analysis }) {
         ) : record.previewUrl ? (
           <img src={record.previewUrl} alt={`Uploaded invoice ${record.fileName}`} />
         ) : (
-          <div className="document-unavailable"><span className="empty-icon"><Icon name="file" size={22} /></span><strong>{isPdf ? "PDF processed for review" : "Image preview unavailable"}</strong><p>{isPdf ? "The original PDF is not retained in invoice history. Page analysis and extracted values remain available in this session." : "Saved history records contain invoice fields and statuses, without the source image."}</p></div>
+          <div className="document-unavailable">
+            <span className="empty-icon"><Icon name="file" size={22} /></span>
+            <strong>{record.documentAvailable ? "Original document stored privately" : isPdf ? "PDF processed for review" : "Image preview unavailable"}</strong>
+            <p>{record.documentAvailable ? "Open the stored original." : isPdf ? "The original PDF is not retained in invoice history. Page analysis and extracted values remain available in this session." : "Saved history records contain invoice fields and statuses, without the source image."}</p>
+            {record.documentAvailable && record.id && (
+              <a
+                className="button button-secondary document-download-link"
+                href={`${API_BASE_URL}/api/invoices/${record.id}/document`}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Open original document
+              </a>
+            )}
+          </div>
         )}
       </div>
       <div className="document-preview-toolbar">
@@ -1053,6 +1091,7 @@ function ReviewPage({
     : !record.isDirty ? record.validationIssues : [];
   const hasValidationIssues = validationIssues.length > 0 || (!record.isDirty && record.validationStatus === "needs_review");
   const extractionIssues = record.invoiceResponse?.validation?.issues || [];
+  const financialIntegrity = record.financialIntegrity || record.invoiceResponse?.validation?.financial_integrity;
   const analysis = record.invoiceResponse?.document_analysis;
   const duplicateBlocked = record.duplicateStatus === "confirmed_duplicate"
     || (record.duplicateStatus === "possible_duplicate" && record.duplicateReviewDecision !== "not_duplicate");
@@ -1060,7 +1099,8 @@ function ReviewPage({
   const fieldGroups = [
     { title: "Invoice identity", names: ["invoiceNumber", "invoiceDate"] },
     { title: "Parties", names: ["vendorName", "vendorGstin", "customerName"] },
-    { title: "Tax breakdown", names: ["subtotal", "cgst", "sgst", "igst"] },
+    { title: "Tax breakdown", names: ["subtotal", "taxableAmount", "cgst", "sgst", "igst", "taxRate", "taxRateType"] },
+    { title: "Adjustments", names: ["discount", "additionalCharges", "freight"] },
     { title: "Amount due", names: ["totalAmount"] },
   ];
 
@@ -1101,7 +1141,7 @@ function ReviewPage({
             showAcknowledgement
             onAcknowledge={onAcknowledgeDocumentReview}
           />
-          <div className="document-file-meta"><span className="file-type-icon"><Icon name="file" size={16} /></span><div><strong>{record.fileName}</strong><span>{record.previewUrl ? `Preview available in this session` : "Original upload is not retained in invoice history"}</span></div></div>
+          <div className="document-file-meta"><span className="file-type-icon"><Icon name="file" size={16} /></span><div><strong>{record.fileName}</strong><span>{record.previewUrl ? "Preview available in this session" : record.documentAvailable ? "Original document is stored locally." : "Original upload is not retained in invoice history"}</span></div></div>
           {Array.isArray(record.invoiceResponse?.extracted_text) && record.invoiceResponse.extracted_text.length > 0 && (
             <details className="ocr-details">
               <summary>View extracted OCR text <span>{record.invoiceResponse.extracted_text.length} lines</span></summary>
@@ -1125,20 +1165,26 @@ function ReviewPage({
                   return (
                     <div className={`field-group field-state-${reviewState.kind} ${fieldError ? "field-group-error" : ""}`} key={field.name}>
                       <div className="field-label-row"><label htmlFor={field.name}>{field.label}{field.required && <span className="required-star"> *</span>}</label><span className={`field-state-badge evidence-${reviewState.kind}`}>{reviewState.label}</span></div>
-                      <input
-                        id={field.name}
-                        name={field.name}
-                        type={field.type}
-                        step={field.type === "number" ? "0.01" : undefined}
-                        min={field.type === "number" ? "0" : undefined}
-                        value={record.editedInvoice[field.name]}
-                        onChange={onFieldChange}
-                        placeholder={field.type === "number" ? "0.00" : field.type === "date" ? undefined : "Enter value"}
-                        aria-invalid={Boolean(fieldError)}
-                        aria-describedby={fieldError ? `${field.name}-error` : undefined}
-                        autoComplete="off"
-                        disabled={submitting || Boolean(record.submissionResult)}
-                      />
+                      {field.type === "select" ? (
+                        <select id={field.name} name={field.name} value={record.editedInvoice[field.name]} onChange={onFieldChange} aria-invalid={Boolean(fieldError)} disabled={submitting || Boolean(record.submissionResult)}>
+                          {field.options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                        </select>
+                      ) : (
+                        <input
+                          id={field.name}
+                          name={field.name}
+                          type={field.type}
+                          step={field.type === "number" ? "0.01" : undefined}
+                          min={field.type === "number" ? "0" : undefined}
+                          value={record.editedInvoice[field.name]}
+                          onChange={onFieldChange}
+                          placeholder={field.type === "number" ? "0.00" : field.type === "date" ? undefined : "Enter value"}
+                          aria-invalid={Boolean(fieldError)}
+                          aria-describedby={fieldError ? `${field.name}-error` : undefined}
+                          autoComplete="off"
+                          disabled={submitting || Boolean(record.submissionResult)}
+                        />
+                      )}
                       <span className="field-source-copy">{reviewState.source}</span>
                       {fieldError && <span className="field-error" id={`${field.name}-error`}>{fieldError}</span>}
                     </div>
@@ -1147,6 +1193,24 @@ function ReviewPage({
               </div>
             </fieldset>
           ))}
+
+          <section className="financial-integrity panel-subsection" aria-labelledby="financial-integrity-title">
+            <div className="financial-integrity-heading">
+              <div><h3 id="financial-integrity-title">Financial Integrity Checks</h3><p>Arithmetic review · ₹{Number(financialIntegrity?.tolerance ?? 1).toFixed(2)} tolerance</p></div>
+              <span className={`integrity-status integrity-${(financialIntegrity?.status || "NOT_CHECKED").toLowerCase()}`}>{financialIntegrity?.status || "NOT_CHECKED"}</span>
+            </div>
+            <div className="integrity-counts"><span>{financialIntegrity?.passed || 0} passed</span><span>{financialIntegrity?.warnings || 0} warnings</span><span>{financialIntegrity?.failed || 0} failed</span></div>
+            {record.isDirty && <p className="integrity-stale-note">Save changes to refresh these checks.</p>}
+            <ul className="integrity-check-list">
+              {(financialIntegrity?.checks || []).map((check, index) => <li key={`${check.check_name}-${index}`} className={`integrity-check integrity-${check.status.toLowerCase()}`}>
+                <div><strong>{check.check_name}</strong><span>{check.explanation}</span></div>
+                <div className="integrity-amounts">{check.expected_amount != null && <span>Expected {formatCurrency(check.expected_amount)}</span>}{check.actual_amount != null && <span>Actual {formatCurrency(check.actual_amount)}</span>}</div>
+                <b>{check.status.replace("_", " ")}</b>
+              </li>)}
+              {!financialIntegrity?.checks?.length && <li className="integrity-empty">Checks will appear when this invoice is saved.</li>}
+            </ul>
+            {record.editedInvoice.lineItems?.length > 0 && <details className="integrity-line-items"><summary>Extracted line items · {record.editedInvoice.lineItems.length}</summary><ul>{record.editedInvoice.lineItems.map((item, index) => <li key={`${item.description || "line"}-${index}`}>{item.description || `Line ${index + 1}`} · Qty {item.quantity ?? "—"} × {formatCurrency(item.unit_price)} · {formatCurrency(item.amount)}</li>)}</ul></details>}
+          </section>
 
           <div className={`validation-issues ${hasValidationIssues ? "has-issues" : ""}`} aria-live="polite">
             <div className="validation-issues-heading"><div className="validation-issues-icon"><Icon name={hasValidationIssues ? "alert" : "check"} size={16} /></div><div><strong>{hasValidationIssues ? "Review required fields" : "Validation checks"}</strong><span>{hasValidationIssues ? `${validationIssues.length || 1} issue${validationIssues.length === 1 ? "" : "s"} need attention` : "Required fields, amount totals, date, and GSTIN"}</span></div></div>
@@ -1340,7 +1404,7 @@ function InvoiceActivityTimeline({ invoiceId, reloadKey }) {
     const timer = window.setTimeout(() => {
       setLoading(true);
       setError("");
-      axios.get(`${API_BASE_URL}/api/invoices/${invoiceId}/audit`)
+      axios.get(`/api/invoices/${invoiceId}/audit`)
         .then((response) => { if (!cancelled) setEvents(response.data); })
         .catch((requestError) => { if (!cancelled) setError(getApiErrorMessage(requestError)); })
         .finally(() => { if (!cancelled) setLoading(false); });
@@ -1403,8 +1467,8 @@ function DuplicateIntelligencePage({ reloadKey, onOpenRecord }) {
   useEffect(() => {
     let cancelled = false;
     Promise.all([
-      axios.get(`${API_BASE_URL}/api/invoices`, { params: { duplicate_status: "possible_duplicate", limit: 100, offset: 0 } }),
-      axios.get(`${API_BASE_URL}/api/invoices`, { params: { duplicate_status: "confirmed_duplicate", limit: 100, offset: 0 } }),
+      axios.get("/api/invoices", { params: { duplicate_status: "possible_duplicate", limit: 100, offset: 0 } }),
+      axios.get("/api/invoices", { params: { duplicate_status: "confirmed_duplicate", limit: 100, offset: 0 } }),
     ]).then(([possibleResponse, confirmedResponse]) => {
       if (!cancelled) {
         setError("");
@@ -1469,7 +1533,7 @@ function AuditTrailPage({ reloadKey }) {
 
   useEffect(() => {
     let cancelled = false;
-    axios.get(`${API_BASE_URL}/api/invoices`, { params: { include_archived: true, limit: 100, offset: 0 } })
+    axios.get("/api/invoices", { params: { include_archived: true, limit: 100, offset: 0 } })
       .then((response) => {
         if (cancelled) return;
         setError("");
@@ -1538,7 +1602,7 @@ function HistoryPage({ reloadKey, archivingInvoiceId, onOpenRecord, onArchive, o
       if (duplicateFilter) params.duplicate_status = duplicateFilter;
 
       try {
-        const response = await axios.get(`${API_BASE_URL}/api/invoices`, { params });
+        const response = await axios.get("/api/invoices", { params });
         if (!cancelled) {
           setResult({ ...response.data, items: response.data.items.map((invoice) => normalizeApiRecord(invoice)) });
           hasLoadedRef.current = true;
